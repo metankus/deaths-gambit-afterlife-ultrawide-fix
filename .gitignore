@@ -1,0 +1,10 @@
+build/
+*.obj
+*.dll
+*.asi
+*.exe
+*.pdb
+*.lib
+*.exp
+*.log
+*.zip
