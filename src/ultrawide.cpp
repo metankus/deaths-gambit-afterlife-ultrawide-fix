@@ -1,0 +1,990 @@
+// Ultrawide logic for Death's Gambit: Afterlife.
+//
+// The game renders the world through view 0 with a 16:9 camera (size picked per area by
+// scr_fixcamera -> camera_set_view_size), resizes the application surface to the resolution
+// chosen in its options, and draws the HUD on a 1920x1080 GUI layer (display_set_gui_size,
+// called every frame). The mod:
+//   * widens every 16:9 camera to the window aspect (Hor+), unless the room is too narrow,
+//   * sizes the application surface to the window aspect while the camera is wide and to
+//     16:9 otherwise, so the runner pillarboxes non-widened scenes like the original game,
+//   * maps the GUI to a centered 16:9 area of the window and extends full-width GUI fills
+//     (fades, cinematic bars) to the screen edges.
+#include "ultrawide.h"
+#include "hooks.h"
+#include "log.h"
+#include <windows.h>
+#include <algorithm>
+#include <climits>
+#include <cmath>
+#include <cstring>
+#include <map>
+#include <string>
+#include <tuple>
+#include <vector>
+
+std::string CurrentRoomName();
+
+static const double kAspect169 = 16.0 / 9.0;
+static const int kNoIndex = INT_MIN;
+
+// Originals we call ourselves.
+static HookEntry *hWinW, *hWinH, *hRoom, *hRoomW, *hRoomH, *hAppSurf, *hSurfW, *hSurfH;
+static HookEntry *hViewGetCam, *hCamGetW, *hCamGetH, *hCamGetX, *hCamGetY, *hCamSetPos;
+static HookEntry *hGuiMax, *hEventType, *hEventNumber, *hSprW, *hSprH, *hSprXOff, *hSprYOff;
+static HookEntry *hObjExists, *hObjGetName, *hInstExists;
+// Hooked built-ins whose originals we also need.
+static HookEntry *hCamSetSize, *hSurfResize;
+
+struct GuiState {
+    bool centered = false;
+    double w = 1920, h = 1080; // virtual GUI size the game asked for
+    double offX = 0, offY = 0;  // window margin expressed in GUI units
+};
+static GuiState g_gui;
+static double g_lastRoom = -1;
+static double g_reqW = 0, g_reqH = 0;     // application surface size the game asked for
+static bool g_surfTouched = false;        // the mod resized the application surface itself
+static double g_lastT = 0;                // target aspect of the last frame (16:9 while inactive)
+static int g_stateIn = 0;                 // debug: frames until the next state line
+static double g_appW = 0, g_appH = 0; // last size we gave the application surface (resize is deferred)
+static unsigned g_frameNo = 0;        // counts display_set_gui_size calls (once per frame)
+static unsigned g_hbFrame = ~0u;      // last frame (g_frameNo) the HealthBar HUD drew on the GUI
+static void HudGateAudit();
+
+// ---------------------------------------------------------------------------------------
+
+static double Num(HookEntry* e, std::initializer_list<double> a) { return (e && e->orig) ? CallBuiltinNum(e, a) : 0.0; }
+
+static double VarNum(HookEntry* e, int ai = kNoIndex) {
+    RValue r = rv_real(0);
+    if (e && e->origGet) e->origGet(nullptr, ai, &r);
+    return rv_num(r);
+}
+
+static void VarSet(HookEntry* e, int ai, double v) {
+    RValue r = rv_real(v);
+    if (e && e->origSet) e->origSet(nullptr, ai, &r);
+}
+
+static bool WindowAspect(double* T, double* W = nullptr, double* H = nullptr) {
+    double w = Num(hWinW, {}), h = Num(hWinH, {});
+    if (w <= 0 || h <= 0) return false;
+    *T = w / h;
+    if (W) *W = w;
+    if (H) *H = h;
+    return true;
+}
+
+static bool Active(double* T, double* W = nullptr, double* H = nullptr) {
+    if (!g_cfg.enabled) return false;
+    if (!WindowAspect(T, W, H)) return false;
+    return *T > kAspect169 + 0.02;
+}
+
+static bool Is169(double w, double h) { return h > 0 && std::fabs(w / h - kAspect169) < 0.03; }
+
+static bool IsWide(double w, double h, double T) { return h > 0 && std::fabs(w / h - T) < 0.03; }
+
+// Width a camera of size w x h asked for by the game should get, or 0 if it must stay as is.
+// The game only uses 16:9 cameras, but its zoom code (__view_set_internal) sets width and
+// height in two calls and steps them from the current size, which it reads back already
+// widened. So a size that is 16:9, wide, or keeps a wide camera's width while changing the
+// height, is the game's 16:9 view of height h and gets the wide width.
+static double WideWidth(double w, double h, double T, double curW, double curH) {
+    bool keepsWideWidth = curW > 0 && w == curW && IsWide(curW, curH, T);
+    if (!(Is169(w, h) || IsWide(w, h, T) || keepsWideWidth)) return 0;
+    double nw = std::round(h * T);
+    double rw = VarNum(hRoomW);
+    if (rw > 0 && rw + 0.5 < nw) {
+        // Room narrower than the wide view: keep it 16:9 and let it pillarbox.
+        return Is169(w, h) ? 0 : std::round(h * kAspect169);
+    }
+    return nw;
+}
+
+static bool InGuiEvent() {
+    if (!hEventType || !hEventType->origGet) return false;
+    double t = VarNum(hEventType), n = VarNum(hEventNumber);
+    return t == 8 && (n == 64 || n == 74 || n == 75);
+}
+
+// Draw, Draw Begin, Draw End: drawing in room coordinates through view 0.
+static bool InWorldDrawEvent() {
+    if (!hEventType || !hEventType->origGet) return false;
+    double t = VarNum(hEventType), n = VarNum(hEventNumber);
+    return t == 8 && (n == 0 || n == 72 || n == 73);
+}
+
+// The runner maps the bounding box of all view ports onto the whole application surface,
+// and draws that surface into the window keeping its aspect (pillar/letterbox). So the
+// application surface aspect decides everything: window aspect while view 0 shows a widened
+// camera, 16:9 otherwise (title, menus, intro, too-narrow rooms) exactly like the original.
+// When the mod is no longer active (the window became 16:9), a surface it widened goes back to
+// the size the game asked for.
+static void ApplySurface() {
+    double T;
+    bool active = Active(&T);
+    if (!active && !g_surfTouched) return;
+    double app = VarNum(hAppSurf);
+    double curW = g_appW, curH = g_appH;
+    if (curW <= 0 || curH <= 0) { curW = Num(hSurfW, { app }); curH = Num(hSurfH, { app }); }
+    double H = g_reqH > 0 ? g_reqH : curH;
+    if (H <= 0) return;
+    double cam = Num(hViewGetCam, { 0 });
+    double cw = Num(hCamGetW, { cam }), ch = Num(hCamGetH, { cam });
+    bool wide = active && IsWide(cw, ch, T);
+    double W = wide ? std::round(H * T) : (g_reqW > 0 && g_reqH > 0 ? g_reqW : std::round(H * kAspect169));
+    if (W == curW && H == curH) return;
+    if (hSurfResize && hSurfResize->orig) {
+        CallBuiltin(hSurfResize, { app, W, H });
+        g_appW = W; g_appH = H;
+        g_surfTouched = true;
+        LogLine("[uw] application_surface %gx%g (camera %gx%g, %s)", W, H, cw, ch,
+            wide ? "wide" : active ? "16:9" : "mod inactive");
+    }
+}
+
+// A new room starts with the camera size from the room data. Rooms whose camera the game
+// never sizes itself (title, intro, menus) keep it and stay 16:9; gameplay rooms are
+// widened when scr_fixcamera calls camera_set_view_size.
+static void OnRoomChange() {
+    double T;
+    double cam = Num(hViewGetCam, { 0 });
+    // Logged also while inactive (Enabled=0), so test scripts can follow vanilla runs.
+    LogLine("[uw] room %g (%gx%g) camera %g %gx%g", g_lastRoom, VarNum(hRoomW), VarNum(hRoomH), cam,
+        Num(hCamGetW, { cam }), Num(hCamGetH, { cam }));
+    if (!Active(&T)) return;
+    ApplySurface();
+}
+
+static void CheckRoom() {
+    double room = VarNum(hRoom);
+    if (room == g_lastRoom) return;
+    g_lastRoom = room;
+    if (g_cfg.debug) AuditRoomChange(CurrentRoomName().c_str());
+    OnRoomChange();
+}
+
+// ---------------------------------------------------------------------------------------
+// Hooks
+
+static void H_CamSetSize(HookEntry* e, RValue* r, void* s, void* o, int argc, RValue* a) {
+    double T;
+    if (argc >= 3 && Active(&T)) {
+        CheckRoom();
+        double w = rv_num(a[1]), h = rv_num(a[2]);
+        double cam = rv_num(a[0]);
+        double nw = WideWidth(w, h, T, Num(hCamGetW, { cam }), Num(hCamGetH, { cam }));
+        if (nw > 0 && nw != w) {
+            RValue b[3] = { a[0], a[1], a[2] };
+            rv_set_real(b[1], nw);
+            CallOrig(e, r, s, o, 3, b);
+        } else {
+            CallOrig(e, r, s, o, argc, a);
+        }
+        if (cam == Num(hViewGetCam, { 0 })) ApplySurface();
+        return;
+    }
+    CallOrig(e, r, s, o, argc, a);
+}
+
+static void H_SurfResize(HookEntry* e, RValue* r, void* s, void* o, int argc, RValue* a) {
+    double T;
+    if (argc >= 3 && g_cfg.enabled && rv_num(a[0]) == VarNum(hAppSurf)) {
+        // Remember the game's own size even while inactive, to give it back later.
+        g_reqW = rv_num(a[1]); g_reqH = rv_num(a[2]);
+        CallOrig(e, r, s, o, argc, a);
+        g_appW = g_reqW; g_appH = g_reqH;
+        if (Active(&T)) {
+            LogLine("[uw] game asks application_surface %gx%g", g_reqW, g_reqH);
+            ApplySurface();
+        }
+        return;
+    }
+    CallOrig(e, r, s, o, argc, a);
+}
+
+static void H_ViewSetCamera(HookEntry* e, RValue* r, void* s, void* o, int argc, RValue* a) {
+    CallOrig(e, r, s, o, argc, a);
+    if (argc >= 1 && rv_num(a[0]) == 0) ApplySurface();
+}
+
+static int ObjectIndex(const char* name);
+static void HudDump();
+
+// Object index of obj_player, looked up once by name (-1 if missing).
+static double PlayerObject() {
+    static double obj = -2;
+    if (obj == -2) {
+        obj = ObjectIndex("obj_player");
+        LogLine("[uw] obj_player index %g", obj);
+    }
+    return obj;
+}
+
+// While the player exists, the view 0 camera is the game's 16:9 view at the camera height,
+// widened to the window aspect while the mod is active (16:9 in rooms narrower than the wide
+// view), checked before every frame is drawn. That catches:
+//   * a freshly loaded scene: it starts with the camera size from the room data and the game
+//     only sizes it itself once the player moves;
+//   * the game's zoom stepping while the window was 16:9 (mod inactive): it adds 2 to the
+//     width and 1 to the height per frame, which leaves sizes like 902x491 (1.84) that are
+//     neither 16:9 nor wide and stay after going back to fullscreen.
+// Once the mod is inactive (16:9 window) but has widened something this session, a camera
+// wider than 16:9 goes back to 16:9. In a session where the mod never widened anything it
+// does nothing, exactly like the original game.
+static void FixViewCamera(bool active, double T) {
+    if (!active && !g_surfTouched) return;
+    double obj = PlayerObject();
+    if (obj < 0 || !hInstExists || Num(hInstExists, { obj }) == 0) return;
+    double cam = Num(hViewGetCam, { 0 });
+    if (cam < 0) return;
+    double cw = Num(hCamGetW, { cam }), ch = Num(hCamGetH, { cam });
+    if (ch <= 0 || cw / ch < kAspect169 - 0.03) return; // narrower than 16:9: not one the game sizes
+    double w169 = std::round(ch * kAspect169);
+    double nw = active ? WideWidth(w169, ch, T, 0, 0) : 0;
+    if (nw <= 0) nw = w169;
+    bool wide = nw != w169;
+    if (wide ? IsWide(cw, ch, T) : Is169(cw, ch)) return;
+    double cx = Num(hCamGetX, { cam }), cy = Num(hCamGetY, { cam });
+    double nx = cx - (nw - cw) / 2;
+    double rw = VarNum(hRoomW);
+    if (rw >= nw) nx = std::max(0.0, std::min(nx, rw - nw));
+    CallBuiltin(hCamSetSize, { cam, nw, ch });
+    CallBuiltin(hCamSetPos, { cam, nx, cy });
+    // The zoom stepping while inactive comes back every frame: log it once a second at most.
+    static unsigned lastLog = 0;
+    if (g_frameNo - lastLog >= 60 || lastLog == 0) {
+        lastLog = g_frameNo;
+        LogLine("[uw] view camera %gx%g -> %gx%g at x %g (%s)", cw, ch, nw, ch, nx, wide ? "wide" : "16:9");
+    }
+    ApplySurface();
+}
+
+// The window aspect changed while playing (fullscreen <-> window, other resolution or
+// monitor): a camera widened for the old aspect gets the new width, or the game's 16:9 width
+// back when the window is no longer wider than 16:9. The game itself only resizes the camera
+// on zoom or room changes, so until then it would show the old aspect squeezed into the new
+// application surface.
+static void CheckAspectChange() {
+    double T;
+    double target = Active(&T) ? T : kAspect169;
+    if (g_lastT == 0 || std::fabs(target - g_lastT) < 0.005) { g_lastT = target; return; }
+    double old = g_lastT;
+    g_lastT = target;
+    g_stateIn = 90;
+    double cam = Num(hViewGetCam, { 0 });
+    if (cam >= 0) {
+        double cw = Num(hCamGetW, { cam }), ch = Num(hCamGetH, { cam });
+        if (ch > 0 && IsWide(cw, ch, old) && !Is169(cw, ch)) {
+            double w169 = std::round(ch * kAspect169);
+            double nw = target > kAspect169 + 0.02 ? WideWidth(w169, ch, target, 0, 0) : 0;
+            if (nw <= 0) nw = w169;
+            if (nw != cw) {
+                double cx = Num(hCamGetX, { cam }), cy = Num(hCamGetY, { cam });
+                double nx = cx - (nw - cw) / 2;
+                double rw = VarNum(hRoomW);
+                if (rw >= nw) nx = std::max(0.0, std::min(nx, rw - nw));
+                CallBuiltin(hCamSetSize, { cam, nw, ch });
+                CallBuiltin(hCamSetPos, { cam, nx, cy });
+                LogLine("[uw] window aspect %.3f -> %.3f: camera %gx%g -> %gx%g", old, target, cw, ch, nw, ch);
+            }
+        }
+    }
+    ApplySurface();
+}
+
+// [Debug] Debug=1: the state the ultrawide logic works from, every 600 frames.
+static void DebugState() {
+    double T = 0, W = 0, H = 0;
+    bool active = Active(&T, &W, &H);
+    double cam = Num(hViewGetCam, { 0 }), app = VarNum(hAppSurf);
+    double obj = PlayerObject();
+    LogLine("[audit] state: window %gx%g (%.3f, %s), view0 camera %g %gx%g at %g,%g, app surface %gx%g (game asked %gx%g), "
+        "player %s, room %g", W, H, T, active ? "active" : "inactive", cam, Num(hCamGetW, { cam }), Num(hCamGetH, { cam }),
+        Num(hCamGetX, { cam }), Num(hCamGetY, { cam }), Num(hSurfW, { app }), Num(hSurfH, { app }), g_reqW, g_reqH,
+        obj >= 0 && Num(hInstExists, { obj }) != 0 ? "yes" : "no", g_lastRoom);
+}
+
+static void H_GuiSize(HookEntry* e, RValue* r, void* s, void* o, int argc, RValue* a) {
+    double T, W, H;
+    HudGateAudit();
+    g_frameNo++;
+    if (g_cfg.debug && (g_frameNo % 600 == 300 || (g_stateIn > 0 && --g_stateIn == 0))) DebugState();
+    AuditFrame();
+    ConfigPoll();
+    TimingTick();
+    CheckRoom();
+    if (g_cfg.enabled) {
+        CheckAspectChange();
+        bool active = Active(&T);
+        FixViewCamera(active, T);
+    }
+    HudDump();
+    if (argc >= 2 && Active(&T, &W, &H) && hGuiMax && hGuiMax->orig) {
+        double gw = rv_num(a[0]), gh = rv_num(a[1]);
+        if (gw > 0 && gh > 0) {
+            double sc = std::min(W / gw, H / gh);
+            double ox = std::floor((W - gw * sc) / 2), oy = std::floor((H - gh * sc) / 2);
+            CallBuiltin(hGuiMax, { sc, sc, ox, oy });
+            static double seen[8][2];
+            static int nSeen = 0;
+            bool known = false;
+            for (int i = 0; i < nSeen; i++) known |= seen[i][0] == gw && seen[i][1] == gh;
+            if (!known && nSeen < 8) { seen[nSeen][0] = gw; seen[nSeen][1] = gh; nSeen++; }
+            if (!known)
+                LogLine("[uw] gui %gx%g centered, scale %.4f offset %g,%g", gw, gh, sc, ox, oy);
+            g_gui.centered = true;
+            g_gui.w = gw; g_gui.h = gh;
+            g_gui.offX = ox / sc; g_gui.offY = oy / sc;
+            rv_set_real(*r, 0);
+            return;
+        }
+    }
+    g_gui.centered = false;
+    CallOrig(e, r, s, o, argc, a);
+}
+
+static void H_GuiMaximize(HookEntry* e, RValue* r, void* s, void* o, int argc, RValue* a) {
+    g_gui.centered = false;
+    CallOrig(e, r, s, o, argc, a);
+}
+
+static void H_GuiGetW(HookEntry* e, RValue* r, void* s, void* o, int argc, RValue* a) {
+    if (g_gui.centered) { rv_set_real(*r, g_gui.w); return; }
+    CallOrig(e, r, s, o, argc, a);
+}
+
+static void H_GuiGetH(HookEntry* e, RValue* r, void* s, void* o, int argc, RValue* a) {
+    if (g_gui.centered) { rv_set_real(*r, g_gui.h); return; }
+    CallOrig(e, r, s, o, argc, a);
+}
+
+static void H_CamQuery(HookEntry* e, RValue* r, void* s, void* o, int argc, RValue* a) {
+    CheckRoom();
+    CallOrig(e, r, s, o, argc, a);
+}
+
+// ---------------------------------------------------------------------------------------
+// GUI drawing. While a GUI event draws on the centered GUI, every draw built-in (and the
+// YYC fast paths that skip the built-in table) goes through here:
+//   * full-width fills (fades, backdrops) are extended over the side margins,
+//   * HUD elements are moved towards the screen edges ([Ultrawide] Hud=edges),
+//   * [Debug] LogHud=1 records which object draws where.
+
+static HookEntry* hObjIndex;
+static HookEntry* hSprGetName;
+
+static double VisibleGuiWidth() { return g_gui.w + 2 * g_gui.offX; }
+static bool SpansGuiWidth(double x1, double x2) { return x1 <= 0.5 && x2 >= g_gui.w - 1.5; }
+
+static bool FillRect(HookEntry* e, RValue* r, void* s, void* o, int argc, RValue* a) {
+    if (argc < 4) return false;
+    double x1 = rv_num(a[0]), x2 = rv_num(a[2]);
+    bool swapped = x1 > x2;
+    if (swapped) std::swap(x1, x2);
+    if (!SpansGuiWidth(x1, x2)) return false;
+    RValue b[16];
+    for (int i = 0; i < argc && i < 16; i++) b[i] = a[i];
+    rv_set_real(b[swapped ? 2 : 0], -g_gui.offX - 2);
+    rv_set_real(b[swapped ? 0 : 2], g_gui.w + g_gui.offX + 2);
+    CallOrig(e, r, s, o, argc, b);
+    return true;
+}
+
+// draw_sprite_stretched(_ext)(spr, sub, x, y, w, h, ...): only small "fill" sprites.
+static bool FillSprStretched(HookEntry* e, RValue* r, void* s, void* o, int argc, RValue* a) {
+    if (argc < 6) return false;
+    double x = rv_num(a[2]), w = rv_num(a[4]);
+    if (!(w > 0 && SpansGuiWidth(x, x + w) && Num(hSprW, { rv_num(a[0]) }) <= 16)) return false;
+    RValue b[16];
+    for (int i = 0; i < argc && i < 16; i++) b[i] = a[i];
+    rv_set_real(b[2], -g_gui.offX - 2);
+    rv_set_real(b[4], VisibleGuiWidth() + 4);
+    CallOrig(e, r, s, o, argc, b);
+    return true;
+}
+
+// A sprite drawn over the whole 16:9 GUI as a solid fill or a dimmer: a tiny sprite scaled up,
+// or any sprite stretched far wider than the screen (the "exit without confirming?" dimmer is
+// spr_ability_cd at x -1500..2100, which ends 150 units short of the right edge at 21:9).
+// Returns the new x scale and left edge that cover the visible width as well.
+static bool FillCover(double sw, double left, double width, double* nxs, double* nleft) {
+    if (!(sw > 0 && SpansGuiWidth(left, left + width))) return false;
+    if (sw > 16 && width < 1.5 * g_gui.w) return false;
+    double nl = std::min(left, -g_gui.offX - 2), nr = std::max(left + width, g_gui.w + g_gui.offX + 2);
+    *nxs = (nr - nl) / sw;
+    *nleft = nl;
+    return true;
+}
+
+// draw_sprite_ext(spr, sub, x, y, xs, ys, rot, col, alpha): fills and dimmers (FillCover).
+static bool FillSprExt(HookEntry* e, RValue* r, void* s, void* o, int argc, RValue* a) {
+    if (argc < 9 || rv_num(a[6]) != 0 || rv_num(a[4]) < 8) return false;
+    double spr = rv_num(a[0]), xs = rv_num(a[4]);
+    double sw = Num(hSprW, { spr });
+    double xo = Num(hSprXOff, { spr });
+    double left = rv_num(a[2]) - xo * xs, nxs, nl;
+    if (!FillCover(sw, left, sw * xs, &nxs, &nl)) return false;
+    RValue b[16];
+    for (int i = 0; i < argc && i < 16; i++) b[i] = a[i];
+    rv_set_real(b[4], nxs);
+    rv_set_real(b[2], nl + xo * nxs);
+    CallOrig(e, r, s, o, argc, b);
+    return true;
+}
+
+// --- objects -------------------------------------------------------------------------------
+
+static std::vector<std::string> g_objNames; // object index -> name, filled once
+
+static void LoadObjectNames() {
+    if (!g_objNames.empty() || !hObjExists || !hObjExists->orig || !hObjGetName || !hObjGetName->orig) return;
+    for (int i = 0; i < 20000; i++) {
+        if (Num(hObjExists, { (double)i }) == 0) break;
+        std::string n = FormatRV(CallBuiltin(hObjGetName, { (double)i }));
+        if (n.size() >= 2 && n.front() == '"') n = n.substr(1, n.size() - 2);
+        g_objNames.push_back(n);
+    }
+    LogLine("[uw] %u objects", (unsigned)g_objNames.size());
+}
+
+static int ObjectIndex(const char* name) {
+    LoadObjectNames();
+    for (size_t i = 0; i < g_objNames.size(); i++) if (g_objNames[i] == name) return (int)i;
+    return -1;
+}
+
+static int ObjectOf(void* self) {
+    if (!self || !hObjIndex || !hObjIndex->origGet) return -1;
+    RValue v = rv_real(-1);
+    hObjIndex->origGet(self, kNoIndex, &v);
+    return (int)rv_num(v);
+}
+
+const char* ObjectNameOf(int obj) {
+    LoadObjectNames();
+    return obj >= 0 && obj < (int)g_objNames.size() ? g_objNames[obj].c_str() : "-";
+}
+
+// --- HUD placement -------------------------------------------------------------------------
+
+// Gameplay HUD objects and the side of the screen they belong to. Everything else (menus,
+// interaction prompts, boss bars, notifications) stays where the game puts it on the
+// centered 16:9 GUI.
+enum : signed char { SIDE_NONE = 0, SIDE_LEFT = -1, SIDE_RIGHT = 1, SIDE_SPLIT = 2 };
+struct HudObject { const char* name; signed char side; };
+static const HudObject kHudObjects[] = {
+    { "HealthBar", SIDE_LEFT },         // health / stamina / soul bars, top left
+    { "GlobalVariables", SIDE_SPLIT },  // abilities bottom left, items bottom right, status icons
+    { "obj_buffui", SIDE_SPLIT },
+    { "obj_currency_ui", SIDE_SPLIT },
+    { "obj_autosave_ui", SIDE_SPLIT },
+};
+static std::vector<signed char> g_objSide; // object index -> SIDE_*
+
+// The split objects also draw parts of the menus: GlobalVariables draws the inventory's
+// selection frame and the "Currently Equipped" comparison panel (sprite + texts) on top of the
+// menu. Those must stay where the game puts them, or the frame lands beside the items. The game
+// keeps the HUD objects alive in menus and just skips their drawing, so whether the gameplay HUD
+// is up in this frame comes from the draw order (measured: in gameplay obj_player draws on the
+// GUI first, then GlobalVariables, then HealthBar; in the inventory inv_character_info and
+// oInventory draw first, then GlobalVariables; the rest menu draws no HUD object at all):
+//   * a menu object drew earlier in this frame, or a split object drew a menu sprite: menu;
+//   * obj_player drew earlier in this frame, or HealthBar drew in the previous frame: HUD.
+// This is right in the very frame a menu opens or closes (no HUD jump for one frame).
+enum : signed char { ROLE_NONE = 0, ROLE_HUD = 1, ROLE_MENU = 2 };
+static const struct { const char* name; signed char role; } kSignalObjects[] = {
+    { "obj_player", ROLE_HUD },
+    { "inv_character_info", ROLE_MENU },
+    { "oInventory", ROLE_MENU },
+};
+static std::vector<signed char> g_objRole; // object index -> ROLE_*
+static int g_hbObj = -1;
+static unsigned g_hudFrame = ~0u, g_menuFrame = ~0u; // last frame a ROLE_HUD / ROLE_MENU object drew
+
+static void BuildHudTable() {
+    static bool built = false;
+    if (built) return;
+    built = true;
+    LoadObjectNames();
+    g_objSide.assign(g_objNames.size(), 0);
+    g_objRole.assign(g_objNames.size(), 0);
+    for (const auto& h : kHudObjects) {
+        int i = ObjectIndex(h.name);
+        if (i >= 0) g_objSide[i] = h.side;
+        else LogLine("[uw] hud object %s not found", h.name);
+    }
+    for (const auto& o : kSignalObjects) {
+        int i = ObjectIndex(o.name);
+        if (i >= 0) g_objRole[i] = o.role;
+        else LogLine("[uw] hud signal object %s not found", o.name);
+    }
+    g_hbObj = ObjectIndex("HealthBar");
+}
+
+// Debug: the decision of the frame's first split draw, checked against whether HealthBar drew
+// in that frame (a mismatch is a frame with the HUD in the wrong place, e.g. a one-frame jump).
+static unsigned g_gateFrame = ~0u;
+static bool g_gateHud = false;
+
+static void HudGateAudit() {
+    static unsigned frames = 0, bad = 0;
+    if (!g_cfg.debug || g_gateFrame != g_frameNo) return;
+    bool hb = g_hbFrame == g_frameNo;
+    frames++;
+    if (hb != g_gateHud && ++bad <= 20)
+        LogLine("[audit] hud gate: frame %u split HUD %s, HealthBar %s", g_frameNo, g_gateHud ? "moved" : "kept",
+            hb ? "drew" : "did not draw");
+    if (frames % 3600 == 0) LogLine("[audit] hud gate: %u mismatches in %u frames", bad, frames);
+}
+
+static bool SplitHudShown() {
+    if (g_menuFrame == g_frameNo) return false;
+    return g_hudFrame == g_frameNo || (g_hbFrame != ~0u && g_frameNo - g_hbFrame <= 1);
+}
+
+// Sprites of the split objects that tell what is on screen: menu parts never move; the HUD's
+// ability bar and item panel are only used by the debug audit (drawn but kept = a gameplay HUD
+// the gate missed).
+enum : signed char { SPR_OTHER = 0, SPR_MENU = 1, SPR_HUD = 2 };
+static const char* const kMenuSprites[] = { "spr_NEW_inventory_highlight", "spr_compare_items" };
+static const char* const kHudSprites[] = { "spr_NEWabilitybar1", "spr_NEW_itemui" };
+static std::vector<signed char> g_sprClass; // sprite index -> SPR_*, -1 not looked up yet
+
+static int SpriteClass(int spr) {
+    if (spr < 0 || spr > 65535 || !hSprGetName || !hSprGetName->orig) return SPR_OTHER;
+    if ((size_t)spr >= g_sprClass.size()) g_sprClass.resize(spr + 1, -1);
+    signed char& c = g_sprClass[spr];
+    if (c < 0) {
+        std::string n = FormatRV(CallBuiltin(hSprGetName, { (double)spr }));
+        if (n.size() >= 2 && n.front() == '"') n = n.substr(1, n.size() - 2);
+        c = SPR_OTHER;
+        for (auto m : kMenuSprites) if (n == m) c = SPR_MENU;
+        for (auto m : kHudSprites) if (n == m) c = SPR_HUD;
+    }
+    return c;
+}
+
+// How far HUD elements move towards their edge, in GUI units: the full way out to the edges
+// (or to the HudAspect width) for Hud=edges, half of it for Hud=between.
+static double HudOffset() {
+    double visW = VisibleGuiWidth();
+    double hudW = g_cfg.hudAspect > 0 ? std::min(visW, g_gui.h * g_cfg.hudAspect) : visW;
+    return std::round(std::max(0.0, (hudW - g_gui.w) / 2) * g_cfg.hudPos);
+}
+
+// spr: the sprite drawn, -1 for text and shapes.
+static int HudSideOf(void* self, int spr) {
+    if (g_cfg.hudPos <= 0) return SIDE_NONE;
+    BuildHudTable();
+    int obj = ObjectOf(self);
+    if (obj < 0 || obj >= (int)g_objSide.size()) return SIDE_NONE;
+    int side = g_objSide[obj];
+    if (obj == g_hbObj) g_hbFrame = g_frameNo;
+    else if (g_objRole[obj] == ROLE_HUD) g_hudFrame = g_frameNo;
+    else if (g_objRole[obj] == ROLE_MENU) g_menuFrame = g_frameNo;
+    else if (side == SIDE_SPLIT) {
+        int cls = SpriteClass(spr);
+        if (cls == SPR_MENU) g_menuFrame = g_frameNo; // and what follows it in this frame
+        bool shown = cls != SPR_MENU && SplitHudShown();
+        if (g_gateFrame != g_frameNo) { g_gateFrame = g_frameNo; g_gateHud = shown; }
+        if (!shown && cls == SPR_HUD && g_cfg.debug) AuditFinding("hud-kept", obj, spr, "split gate", 0, 0, 0, 0);
+        if (!shown) return SIDE_NONE;
+    }
+    return side;
+}
+
+// SIDE_SPLIT objects draw elements for both sides: an element (horizontal extent l..r in GUI
+// units) moves only when it clearly sits in the outer part of one half; anything reaching
+// towards the middle stays, so panels and centered text keep together.
+static int SplitSide(double l, double r) {
+    if (l > r) std::swap(l, r);
+    double w = g_gui.w;
+    if (l < w * 0.30 && r < w * 0.45) return SIDE_LEFT;
+    if (r > w * 0.70 && l > w * 0.55) return SIDE_RIGHT;
+    return SIDE_NONE;
+}
+
+static double ShiftFor(int side) { return side == SIDE_LEFT || side == SIDE_RIGHT ? side * HudOffset() : 0; }
+
+static void SpriteExtent(double spr, double x, double xs, double* l, double* r) {
+    double w = Num(hSprW, { spr }), xo = Num(hSprXOff, { spr });
+    *l = x - xo * xs;
+    *r = *l + w * xs;
+}
+
+// Horizontal extent l..r of a table draw call (x coordinates only for shapes and text).
+static void DrawExtent(const char* n, int argc, const RValue* a, const signed char* xs, double* l, double* r) {
+    auto arg = [&](int i) { return i < argc ? rv_num(a[i]) : 0.0; };
+    *l = 1e9; *r = -1e9;
+    if (strcmp(n, "draw_sprite") == 0) SpriteExtent(arg(0), arg(2), 1, l, r);
+    else if (strcmp(n, "draw_sprite_ext") == 0) SpriteExtent(arg(0), arg(2), arg(4), l, r);
+    else if (strncmp(n, "draw_sprite_stretched", 21) == 0) { *l = arg(2); *r = *l + arg(4); }
+    else if (strcmp(n, "draw_sprite_part") == 0) { *l = arg(6); *r = *l + arg(4); }
+    else if (strcmp(n, "draw_sprite_part_ext") == 0 || strcmp(n, "draw_sprite_general") == 0) {
+        *l = arg(6); *r = *l + arg(4) * arg(8);
+    } else if (strcmp(n, "draw_surface") == 0) { *l = arg(1); *r = *l + Num(hSurfW, { arg(0) }); }
+    else if (strcmp(n, "draw_surface_ext") == 0) { *l = arg(1); *r = *l + Num(hSurfW, { arg(0) }) * arg(3); }
+    else if (strncmp(n, "draw_surface_stretched", 22) == 0) { *l = arg(1); *r = *l + arg(3); }
+    else if (strcmp(n, "draw_surface_part") == 0) { *l = arg(5); *r = *l + arg(3); }
+    else if (strcmp(n, "draw_surface_part_ext") == 0 || strcmp(n, "draw_surface_general") == 0) {
+        *l = arg(5); *r = *l + arg(3) * arg(7);
+    } else {
+        for (int k = 0; k < 4 && xs[k] >= 0; k++) { *l = std::min(*l, arg(xs[k])); *r = std::max(*r, arg(xs[k])); }
+    }
+    if (*l > *r) std::swap(*l, *r);
+}
+
+// --- debug audit checks ([Debug] Debug=1, see audit.cpp) -------------------------------------
+
+// A GUI element (extent before any HUD shift) that lies outside the centred 16:9 GUI but
+// inside the visible window: off-screen parked UI that now shows in the side margins. Elements
+// spanning the full 16:9 width are 16:9 images that stay pillarboxed.
+static void AuditGui(void* self, const char* fn, int spr, double l, double r, double y) {
+    if (l < -1 || r > g_gui.w + 1) {
+        if (r > -g_gui.offX && l < g_gui.w + g_gui.offX) AuditFinding("gui-margin", ObjectOf(self), spr, fn, l, r, y, 0);
+    } else if (SpansGuiWidth(l, r) && r - l > 4) {
+        AuditFinding("gui-16:9-img", ObjectOf(self), spr, fn, l, r, y, 0);
+    }
+}
+
+// A world draw about as wide as the 16:9 view that ends inside the wide view: an overlay sized
+// for the original camera. a = offset from the camera's left edge (constant while the camera
+// moves = attached to the camera), b = width.
+static void AuditWorld(void* self, const char* fn, int spr, double l, double r) {
+    static unsigned camFrame = ~0u;
+    static double cx, cw, ch;
+    if (camFrame != g_frameNo) {
+        camFrame = g_frameNo;
+        double cam = Num(hViewGetCam, { 0 });
+        cx = Num(hCamGetX, { cam }); cw = Num(hCamGetW, { cam }); ch = Num(hCamGetH, { cam });
+    }
+    double w169 = ch * kAspect169, ext = r - l;
+    if (ch <= 0 || cw < w169 + 2 || ext < 0.85 * w169 || ext > 1.15 * w169) return;
+    if (r <= cx || l >= cx + cw || (l <= cx + 1 && r >= cx + cw - 1)) return;
+    AuditFinding("cam-overlay", ObjectOf(self), spr, fn, l, r, l - cx, ext);
+}
+
+// --- diagnostics -----------------------------------------------------------------------------
+
+// Per (object, event, sprite or -1 for other draws): call count, position range, functions
+// used and for text one sample string.
+struct HudStat { unsigned n = 0; double x0 = 1e9, x1 = -1e9, y0 = 1e9, y1 = -1e9; std::string funcs, text; };
+static std::map<std::tuple<int, int, int>, HudStat> g_hudStats;
+static DWORD g_hudDumpTick = 0;
+
+static void HudRecord(void* self, const char* fn, double x, double y, int spr = -1, const RValue* text = nullptr) {
+    int ev = (int)VarNum(hEventNumber);
+    HudStat& st = g_hudStats[{ ObjectOf(self), ev, spr }];
+    st.n++;
+    st.x0 = std::min(st.x0, x); st.x1 = std::max(st.x1, x);
+    st.y0 = std::min(st.y0, y); st.y1 = std::max(st.y1, y);
+    if (st.funcs.find(fn) == std::string::npos && st.funcs.size() < 200) { st.funcs += fn; st.funcs += ' '; }
+    if (text && st.text.empty()) st.text = FormatRV(*text);
+}
+
+static void HudDump() {
+    if (!g_cfg.logHud || GetTickCount() - g_hudDumpTick < 4000) return;
+    g_hudDumpTick = GetTickCount();
+    if (g_hudStats.empty()) return;
+    LoadObjectNames();
+    LogLine("[hud] ---- %s", CurrentRoomName().c_str());
+    for (auto& kv : g_hudStats) {
+        int obj = std::get<0>(kv.first), spr = std::get<2>(kv.first);
+        const char* name = obj >= 0 && obj < (int)g_objNames.size() ? g_objNames[obj].c_str() : "?";
+        std::string sname = spr >= 0 && hSprGetName && hSprGetName->orig
+            ? FormatRV(CallBuiltin(hSprGetName, { (double)spr })) : "";
+        const HudStat& st = kv.second;
+        LogLine("[hud] %-22s ev%d %-28s n=%-5u x %7.1f..%-7.1f y %6.1f..%-6.1f %s%s", name, std::get<1>(kv.first),
+            sname.c_str(), st.n, st.x0, st.x1, st.y0, st.y1, st.funcs.c_str(), st.text.c_str());
+    }
+    g_hudStats.clear();
+}
+
+// --- table built-ins -------------------------------------------------------------------------
+
+typedef bool (*FillFn)(HookEntry*, RValue*, void*, void*, int, RValue*);
+struct DrawDesc { const char* name; signed char x[4]; signed char y; FillFn fill; };
+
+#define X1(a) { a, -1, -1, -1 }
+#define X2(a, b) { a, b, -1, -1 }
+static const DrawDesc kDraws[] = {
+    { "draw_sprite", X1(2), 3, nullptr },
+    { "draw_sprite_ext", X1(2), 3, FillSprExt },
+    { "draw_sprite_part", X1(6), 7, nullptr },
+    { "draw_sprite_part_ext", X1(6), 7, nullptr },
+    { "draw_sprite_stretched", X1(2), 3, FillSprStretched },
+    { "draw_sprite_stretched_ext", X1(2), 3, FillSprStretched },
+    { "draw_sprite_general", X1(6), 7, nullptr },
+    { "draw_sprite_pos", { 2, 4, 6, 8 }, 3, nullptr },
+    { "draw_text", X1(0), 1, nullptr },
+    { "draw_text_ext", X1(0), 1, nullptr },
+    { "draw_text_colour", X1(0), 1, nullptr },
+    { "draw_text_color", X1(0), 1, nullptr },
+    { "draw_text_ext_colour", X1(0), 1, nullptr },
+    { "draw_text_ext_color", X1(0), 1, nullptr },
+    { "draw_text_transformed", X1(0), 1, nullptr },
+    { "draw_text_ext_transformed", X1(0), 1, nullptr },
+    { "draw_text_transformed_colour", X1(0), 1, nullptr },
+    { "draw_text_transformed_color", X1(0), 1, nullptr },
+    { "draw_text_ext_transformed_colour", X1(0), 1, nullptr },
+    { "draw_text_ext_transformed_color", X1(0), 1, nullptr },
+    { "draw_rectangle", X2(0, 2), 1, FillRect },
+    { "draw_rectangle_colour", X2(0, 2), 1, FillRect },
+    { "draw_rectangle_color", X2(0, 2), 1, FillRect },
+    { "draw_roundrect", X2(0, 2), 1, nullptr },
+    { "draw_roundrect_ext", X2(0, 2), 1, nullptr },
+    { "draw_roundrect_colour", X2(0, 2), 1, nullptr },
+    { "draw_roundrect_color", X2(0, 2), 1, nullptr },
+    { "draw_roundrect_colour_ext", X2(0, 2), 1, nullptr },
+    { "draw_roundrect_color_ext", X2(0, 2), 1, nullptr },
+    { "draw_healthbar", X2(0, 2), 1, nullptr },
+    { "draw_line", X2(0, 2), 1, nullptr },
+    { "draw_line_width", X2(0, 2), 1, nullptr },
+    { "draw_line_colour", X2(0, 2), 1, nullptr },
+    { "draw_line_color", X2(0, 2), 1, nullptr },
+    { "draw_line_width_colour", X2(0, 2), 1, nullptr },
+    { "draw_line_width_color", X2(0, 2), 1, nullptr },
+    { "draw_triangle", { 0, 2, 4, -1 }, 1, nullptr },
+    { "draw_triangle_colour", { 0, 2, 4, -1 }, 1, nullptr },
+    { "draw_triangle_color", { 0, 2, 4, -1 }, 1, nullptr },
+    { "draw_circle", X1(0), 1, nullptr },
+    { "draw_circle_colour", X1(0), 1, nullptr },
+    { "draw_circle_color", X1(0), 1, nullptr },
+    { "draw_ellipse", X2(0, 2), 1, nullptr },
+    { "draw_ellipse_colour", X2(0, 2), 1, nullptr },
+    { "draw_ellipse_color", X2(0, 2), 1, nullptr },
+    { "draw_point", X1(0), 1, nullptr },
+    { "draw_point_colour", X1(0), 1, nullptr },
+    { "draw_point_color", X1(0), 1, nullptr },
+    { "draw_vertex", X1(0), 1, nullptr },
+    { "draw_vertex_colour", X1(0), 1, nullptr },
+    { "draw_vertex_color", X1(0), 1, nullptr },
+    { "draw_vertex_texture", X1(0), 1, nullptr },
+    { "draw_vertex_texture_colour", X1(0), 1, nullptr },
+    { "draw_vertex_texture_color", X1(0), 1, nullptr },
+    { "draw_surface", X1(1), 2, nullptr },
+    { "draw_surface_ext", X1(1), 2, nullptr },
+    { "draw_surface_stretched", X1(1), 2, nullptr },
+    { "draw_surface_stretched_ext", X1(1), 2, nullptr },
+    { "draw_surface_part", X1(5), 6, nullptr },
+    { "draw_surface_part_ext", X1(5), 6, nullptr },
+    { "draw_surface_general", X1(5), 6, nullptr },
+};
+#undef X1
+#undef X2
+
+static void H_GuiDraw(HookEntry* e, RValue* r, void* s, void* o, int argc, RValue* a) {
+    const DrawDesc* d = (const DrawDesc*)e->user;
+    if (!d || argc > 16) { CallOrig(e, r, s, o, argc, a); return; }
+    bool sprite = strncmp(d->name, "draw_sprite", 11) == 0;
+    if (!g_gui.centered || !InGuiEvent()) {
+        if (g_cfg.debug && g_gui.centered && InWorldDrawEvent()) {
+            double l, rr;
+            DrawExtent(d->name, argc, a, d->x, &l, &rr);
+            AuditWorld(s, d->name, sprite ? (int)rv_num(a[0]) : -1, l, rr);
+        }
+        CallOrig(e, r, s, o, argc, a);
+        return;
+    }
+    if (d->fill && d->fill(e, r, s, o, argc, a)) return;
+    if (g_cfg.logHud && d->x[0] < argc && d->y < argc) {
+        bool text = strncmp(d->name, "draw_text", 9) == 0;
+        HudRecord(s, d->name, rv_num(a[d->x[0]]), rv_num(a[d->y]), sprite ? (int)rv_num(a[0]) : -1,
+            text && argc > 2 ? &a[2] : nullptr);
+    }
+    int side = HudSideOf(s, sprite ? (int)rv_num(a[0]) : -1);
+    if (side == SIDE_SPLIT || g_cfg.debug) {
+        double l, rr;
+        DrawExtent(d->name, argc, a, d->x, &l, &rr);
+        if (g_cfg.debug) AuditGui(s, d->name, sprite ? (int)rv_num(a[0]) : -1, l, rr, d->y < argc ? rv_num(a[d->y]) : 0);
+        if (side == SIDE_SPLIT) side = SplitSide(l, rr);
+    }
+    double shift = ShiftFor(side);
+    if (shift == 0) { CallOrig(e, r, s, o, argc, a); return; }
+    RValue b[16];
+    for (int i = 0; i < argc; i++) b[i] = a[i];
+    for (int k = 0; k < 4 && d->x[k] >= 0; k++)
+        if (d->x[k] < argc && rv_is_number(b[d->x[k]])) rv_set_real(b[d->x[k]], rv_num(b[d->x[k]]) + shift);
+    CallOrig(e, r, s, o, argc, b);
+}
+
+// --- YYC fast paths --------------------------------------------------------------------------
+// YYC calls a few draw functions straight into the runner instead of through the table:
+//   YYGML_draw_sprite(CInstance* self, int spr, int sub, float x, float y)
+//   YYGML_draw_sprite_ext(CInstance* self, int spr, int sub, float x, float y,
+//                         float xs, float ys, float rot, int col, float alpha)
+//   draw_rectangle(float x1, float y1, float x2, float y2, int outline)   (current colour)
+// The addresses are for this game build; each detour checks the code bytes first.
+typedef int(__cdecl* TDrawSprFast)(void*, int, int, float, float);
+typedef int(__cdecl* TDrawSprExtFast)(void*, int, int, float, float, float, float, float, int, float);
+typedef int(__cdecl* TDrawRectFast)(float, float, float, float, int);
+static TDrawSprFast g_drawSprFast = nullptr;
+static TDrawSprExtFast g_drawSprExtFast = nullptr;
+static TDrawRectFast g_drawRectFast = nullptr;
+
+static int __cdecl D_DrawSprFast(void* self, int spr, int sub, float x, float y) {
+    g_hookCalls++;
+    {
+        ModTimer t;
+        if (g_gui.centered && InGuiEvent()) {
+            if (g_cfg.logHud) HudRecord(self, "draw_sprite*", x, y, spr);
+            int side = HudSideOf(self, spr);
+            if (side == SIDE_SPLIT || g_cfg.debug) {
+                double l, r;
+                SpriteExtent(spr, x, 1, &l, &r);
+                if (g_cfg.debug) AuditGui(self, "draw_sprite*", spr, l, r, y);
+                if (side == SIDE_SPLIT) side = SplitSide(l, r);
+            }
+            x += (float)ShiftFor(side);
+        } else if (g_cfg.debug && g_gui.centered && InWorldDrawEvent()) {
+            double l, r;
+            SpriteExtent(spr, x, 1, &l, &r);
+            AuditWorld(self, "draw_sprite*", spr, l, r);
+        }
+    }
+    return g_drawSprFast(self, spr, sub, x, y);
+}
+
+static int __cdecl D_DrawSprExtFast(void* self, int spr, int sub, float x, float y, float xs, float ys, float rot,
+    int col, float alpha) {
+    g_hookCalls++;
+    ModTimer t;
+    if (g_gui.centered && !InGuiEvent()) {
+        if (g_cfg.debug && rot == 0 && InWorldDrawEvent()) {
+            double l, r;
+            SpriteExtent(spr, x, xs, &l, &r);
+            if (l > r) std::swap(l, r);
+            AuditWorld(self, "draw_sprite_ext*", spr, l, r);
+        }
+    } else if (g_gui.centered) {
+        bool filled = false;
+        if (rot == 0 && xs > 0 && ys > 0) {
+            double sw = Num(hSprW, { (double)spr });
+            double xo = Num(hSprXOff, { (double)spr });
+            double left = x - xo * xs;
+            if (sw > 0 && SpansGuiWidth(left, left + sw * xs)) {
+                double sh = Num(hSprH, { (double)spr });
+                double yo = Num(hSprYOff, { (double)spr });
+                double visW = VisibleGuiWidth();
+                static int lastLogged = -1;
+                if (g_cfg.logCalls && spr != lastLogged) {
+                    lastLogged = spr;
+                    LogLine("[uw] gui sprite %d %gx%g at %g,%g scale %g,%g", spr, sw, sh, x, y, xs, ys);
+                }
+                double nxs, nl;
+                if (FillCover(sw, left, sw * xs, &nxs, &nl)) {
+                    // Solid fill or dimmer: widen it over the side margins.
+                    x = (float)(nl + xo * nxs);
+                    xs = (float)nxs;
+                    filled = true;
+                } else if (sh > 0 && std::fabs(sw / sh - visW / g_gui.h) < 0.03 && std::fabs(sw * xs - g_gui.w) < 4) {
+                    // Wide screen capture (pause/menu backdrop) fitted to the 16:9 width: fill the
+                    // whole visible width instead, keeping its aspect.
+                    double k = visW / (sw * xs);
+                    double top = y - yo * ys, h = sh * ys;
+                    double nys = ys * k, nxs = xs * k;
+                    double ntop = top <= 0.5 ? top : (top + h / 2) - sh * nys / 2;
+                    x = (float)(-g_gui.offX + xo * nxs);
+                    y = (float)(ntop + yo * nys);
+                    xs = (float)nxs;
+                    ys = (float)nys;
+                    filled = true;
+                }
+            }
+        }
+        if (!filled) {
+            if (g_cfg.logHud) HudRecord(self, "draw_sprite_ext*", x, y, spr);
+            int side = HudSideOf(self, spr);
+            if (side == SIDE_SPLIT || g_cfg.debug) {
+                double l, r;
+                SpriteExtent(spr, x, xs, &l, &r);
+                if (l > r) std::swap(l, r);
+                if (g_cfg.debug) AuditGui(self, "draw_sprite_ext*", spr, l, r, y);
+                if (side == SIDE_SPLIT) side = SplitSide(l, r);
+            }
+            x += (float)ShiftFor(side);
+        }
+    }
+    g_modTicks += g_timing ? QpcNow() - g_modT0 : 0;
+    int ret = g_drawSprExtFast(self, spr, sub, x, y, xs, ys, rot, col, alpha);
+    if (g_timing) g_modT0 = QpcNow();
+    return ret;
+}
+
+static int __cdecl D_DrawRectFast(float x1, float y1, float x2, float y2, int outline) {
+    g_hookCalls++;
+    {
+        ModTimer t;
+        if (g_gui.centered && InGuiEvent()) {
+            float lo = std::min(x1, x2), hi = std::max(x1, x2);
+            if (SpansGuiWidth(lo, hi)) {
+                float nl = (float)(-g_gui.offX - 2), nh = (float)(g_gui.w + g_gui.offX + 2);
+                if (x1 <= x2) { x1 = nl; x2 = nh; } else { x1 = nh; x2 = nl; }
+            } else {
+                // No instance argument, so the drawing object is unknown: never moved with the
+                // HUD (the gameplay HUD does not use it).
+                if (g_cfg.logHud) HudRecord(nullptr, "draw_rectangle*", x1, y1);
+                if (g_cfg.debug) AuditGui(nullptr, "draw_rectangle*", -1, lo, hi, y1);
+            }
+        } else if (g_cfg.debug && g_gui.centered && InWorldDrawEvent()) {
+            AuditWorld(nullptr, "draw_rectangle*", -1, std::min(x1, x2), std::max(x1, x2));
+        }
+    }
+    return g_drawRectFast(x1, y1, x2, y2, outline);
+}
+
+void UltrawideRegister() {
+    hWinW = FindOnly("window_get_width");
+    hWinH = FindOnly("window_get_height");
+    hRoom = FindOnly("room", true);
+    hRoomW = FindOnly("room_width", true);
+    hRoomH = FindOnly("room_height", true);
+    hAppSurf = FindOnly("application_surface", true);
+    hSurfW = FindOnly("surface_get_width");
+    hSurfH = FindOnly("surface_get_height");
+    hCamSetPos = FindOnly("camera_set_view_pos");
+    hGuiMax = FindOnly("display_set_gui_maximize");
+    hEventType = FindOnly("event_type", true);
+    hEventNumber = FindOnly("event_number", true);
+    hSprW = FindOnly("sprite_get_width");
+    hSprXOff = FindOnly("sprite_get_xoffset");
+    hSprH = FindOnly("sprite_get_height");
+    hSprYOff = FindOnly("sprite_get_yoffset");
+    hObjExists = FindOnly("object_exists");
+    hObjGetName = FindOnly("object_get_name");
+    hInstExists = FindOnly("instance_exists");
+    hObjIndex = FindOnly("object_index", true);
+    hSprGetName = FindOnly("sprite_get_name");
+
+    hCamSetSize = AddFunc("camera_set_view_size", H_CamSetSize);
+    hSurfResize = AddFunc("surface_resize", H_SurfResize);
+    AddFunc("view_set_camera", H_ViewSetCamera);
+    AddFunc("display_set_gui_size", H_GuiSize);
+    AddFunc("display_set_gui_maximize", H_GuiMaximize);
+    AddFunc("display_set_gui_maximise", H_GuiMaximize);
+    AddFunc("display_get_gui_width", H_GuiGetW);
+    AddFunc("display_get_gui_height", H_GuiGetH);
+    hViewGetCam = AddFunc("view_get_camera", H_CamQuery);
+    hCamGetW = AddFunc("camera_get_view_width", H_CamQuery);
+    hCamGetH = AddFunc("camera_get_view_height", H_CamQuery);
+    hCamGetX = AddFunc("camera_get_view_x", H_CamQuery);
+    hCamGetY = AddFunc("camera_get_view_y", H_CamQuery);
+    for (const auto& d : kDraws) AddFunc(d.name, H_GuiDraw)->user = &d;
+}
+
+void UltrawidePostInstall() {
+    g_drawSprFast = (TDrawSprFast)InlineHookRva(0xBE50120, "56 8b 74 24 10 85 f6 79 13 8b 4c 24 08 e8", 5,
+        (void*)D_DrawSprFast);
+    g_drawSprExtFast = (TDrawSprExtFast)InlineHookRva(0xBE50190, "56 8b 74 24 10 85 f6 79 13 8b 4c 24", 5,
+        (void*)D_DrawSprExtFast);
+    g_drawRectFast = (TDrawRectFast)InlineHookRva(0xBE52190,
+        "ff 74 24 14 a1 ?? ?? ?? ?? f3 0f 10 44 24 14 50 50 50 50", 9, (void*)D_DrawRectFast);
+    LogLine("[uw] fast paths: draw_sprite %s, draw_sprite_ext %s, draw_rectangle %s",
+        g_drawSprFast ? "hooked" : "NOT hooked", g_drawSprExtFast ? "hooked" : "NOT hooked",
+        g_drawRectFast ? "hooked" : "NOT hooked");
+    LogLine("[uw] event_type var %s, gui maximize %s, hud %s (aspect %g)",
+        (hEventType && hEventType->found) ? "ok" : "missing", (hGuiMax && hGuiMax->found) ? "ok" : "missing",
+        HudModeName(), g_cfg.hudAspect);
+}
