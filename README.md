@@ -1,10 +1,10 @@
 # Death's Gambit: Afterlife Ultrawide Fix
 
-[![Download](https://img.shields.io/github/v/release/Kejczo/deaths-gambit-afterlife-ultrawide-fix?label=download&style=flat-square)](https://github.com/Kejczo/deaths-gambit-afterlife-ultrawide-fix/releases/latest) [![Downloads](https://img.shields.io/github/downloads/Kejczo/deaths-gambit-afterlife-ultrawide-fix/total?style=flat-square)](https://github.com/Kejczo/deaths-gambit-afterlife-ultrawide-fix/releases)
+[![Download](https://img.shields.io/github/v/release/metankus/deaths-gambit-afterlife-ultrawide-fix?label=download&style=flat-square)](https://github.com/metankus/deaths-gambit-afterlife-ultrawide-fix/releases/latest) [![Downloads](https://img.shields.io/github/downloads/metankus/deaths-gambit-afterlife-ultrawide-fix/total?style=flat-square)](https://github.com/metankus/deaths-gambit-afterlife-ultrawide-fix/releases)
 
 An **ultrawide / widescreen fix for Death's Gambit: Afterlife** on PC. It makes the game fill 21:9 screens (3440x1440, 2560x1080) and wider ones without stretching: the camera shows more of the world (Hor+), pixels stay square and sharp, the gameplay HUD moves towards the screen edges and menus, inventory and map stay in the centered 16:9 area.
 
-**[Download the latest version](https://github.com/Kejczo/deaths-gambit-afterlife-ultrawide-fix/releases/latest)** (the `.zip` under Assets) and extract it into the game folder. Details below.
+**[Download the latest version](https://github.com/metankus/deaths-gambit-afterlife-ultrawide-fix/releases/latest)** (the `.zip` under Assets) and extract it into the game folder. Details below.
 
 ![Death's Gambit: Afterlife Ultrawide Fix at 3440x1440](images/screenshot.png)
 
@@ -166,4 +166,4 @@ running build.bat; the result is build\version.dll.
 
 ## More mods
 
-Other ultrawide fixes and mods: [Kejczo/Mods](https://github.com/Kejczo/Mods).
+Other ultrawide fixes and mods: [metankus/Mods](https://github.com/metankus/Mods).
