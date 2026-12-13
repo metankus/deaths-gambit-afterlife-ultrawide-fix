@@ -76,6 +76,7 @@ double CallBuiltinNum(HookEntry* e, std::initializer_list<double> args);
 void InitSymbols();
 std::string CallerChain(void** esp, int maxNames);
 uintptr_t FirstGmlCaller(void** esp);
+std::string RawChain(void** esp, int n);
 std::string SymbolFor(uintptr_t addr);
 std::string FormatRV(const RValue& v);
 std::string FormatArgs(int argc, const RValue* args);

@@ -1,6 +1,7 @@
 #pragma once
+#include <string>
 
-#define UW_VERSION "1.2.0"
+#define UW_VERSION "1.2.2"
 
 struct Config {
     bool enabled = true;
@@ -11,6 +12,12 @@ struct Config {
     bool logHud = false;    // [Debug] LogHud: which object draws where on the GUI
     bool debug = false;     // [Debug] Debug: audit for ultrawide problems + per-frame cost, F8 window shapes
     bool fakePad = false;   // [Debug] FakePad (with Debug=1): virtual gamepad on the numeric keypad for tests
+    bool dialoguePillarbox = true; // [Ultrawide] Dialogues: pillarbox (default) = 16:9 during dialogues/cutscenes, wide = keep wide
+    std::string pillarboxObjects;  // [Debug] PillarboxObjects: comma list replacing the built-in dialogue/cutscene objects
+    bool census = false;
+    int warpRoom = -1;             // [Debug] WarpRoom: room index to go to first (room_goto)
+    std::string warpTo;
+    std::string deactivate;        // [Debug] Deactivate: objects kept deactivated (enemies during tests)            // [Debug] WarpTo: F7 moves the player to this object's first instance    // [Debug] Census: log which object types appear/disappear (finds dialogue objects)
 };
 extern Config g_cfg;
 

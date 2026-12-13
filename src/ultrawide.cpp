@@ -17,7 +17,9 @@
 #include <climits>
 #include <cmath>
 #include <cstring>
+#include <intrin.h>
 #include <map>
+#include <set>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -50,6 +52,16 @@ static double g_appW = 0, g_appH = 0; // last size we gave the application surfa
 static unsigned g_frameNo = 0;        // counts display_set_gui_size calls (once per frame)
 static unsigned g_hbFrame = ~0u;      // last frame (g_frameNo) the HealthBar HUD drew on the GUI
 static void HudGateAudit();
+static bool g_cine = false;           // a dialogue/cutscene is on and [Ultrawide] Dialogues=pillarbox: 16:9
+static void UpdateCinematic();
+static void NoteCineDraw(void* self);
+static void FixViewCamera(bool active, double T);
+static void ApplySurface();
+static void Census();
+static void Warp();
+static void DebugDeactivate();
+static void CamUseLog(const char* what, void* self);
+static int ObjectOf(void* self);
 
 // ---------------------------------------------------------------------------------------
 
@@ -91,6 +103,7 @@ static bool IsWide(double w, double h, double T) { return h > 0 && std::fabs(w /
 // widened. So a size that is 16:9, wide, or keeps a wide camera's width while changing the
 // height, is the game's 16:9 view of height h and gets the wide width.
 static double WideWidth(double w, double h, double T, double curW, double curH) {
+    if (g_cine) return 0; // dialogue/cutscene: the game's own 16:9 sizes
     bool keepsWideWidth = curW > 0 && w == curW && IsWide(curW, curH, T);
     if (!(Is169(w, h) || IsWide(w, h, T) || keepsWideWidth)) return 0;
     double nw = std::round(h * T);
@@ -168,13 +181,74 @@ static void CheckRoom() {
 // ---------------------------------------------------------------------------------------
 // Hooks
 
+// The game's zoom objects (obj_aldwynn_zoomout1 after resting at a statue, zoom blocks, boss
+// arenas) step the camera "width += 2, height += 1" from its current size until the camera
+// width (a global the game reads back every frame) passes the instance variable
+// cam_wview_target. With the widened width the original zoom-out ends at once, at a smaller
+// height. So the steps are taken in the game's 16:9 width (tracked here), the wide camera
+// follows at the same height, and the zooming instance's target moves by the same
+// difference, so the zoom ends at the height of the original.
+static struct { double cam = -1, realW = 0, gameW = 0; } g_gameCam;
+static std::set<int> g_sizers;
+static const int kVarCamTarget = 0x1BC4B; // cam_wview_target, this game build
+
+static double GameWidth(double cam, double realW, double h) {
+    if (g_gameCam.cam == cam && g_gameCam.realW == realW) return g_gameCam.gameW;
+    return std::round(h * kAspect169);
+}
+
+// The instance variable slot the game code itself uses: CInstance vtable[1](id).
+static RValue* InstVarRef(void* inst, int id) {
+    typedef RValue* (__thiscall* Fn)(void*, int);
+    return inst ? ((Fn)(*(void***)inst)[1])(inst, id) : nullptr;
+}
+
+static void ShiftZoomTarget(void* inst, double offset) {
+    static std::map<void*, std::pair<double, double>> orig; // instance -> (original, last written)
+    RValue* v = InstVarRef(inst, kVarCamTarget);
+    if (!v || !rv_is_number(*v)) return;
+    double cur = rv_num(*v);
+    auto it = orig.find(inst);
+    if (it == orig.end() || it->second.second != cur) {
+        if (cur < 100 || cur > 10000) return; // not a camera width: leave it
+        if (orig.size() > 256) orig.clear();
+        it = orig.insert_or_assign(inst, std::make_pair(cur, cur)).first;
+        LogLine("[uw] zoom %s: target width %g (game), %g (wide)", ObjectNameOf(ObjectOf(inst)), cur, cur + offset);
+    }
+    double t = it->second.first + offset;
+    rv_set_real(*v, t);
+    it->second.second = t;
+}
+
 static void H_CamSetSize(HookEntry* e, RValue* r, void* s, void* o, int argc, RValue* a) {
     double T;
+    if (g_cfg.logCalls) CamUseLog("set_size", s);
     if (argc >= 3 && Active(&T)) {
         CheckRoom();
         double w = rv_num(a[1]), h = rv_num(a[2]);
         double cam = rv_num(a[0]);
-        double nw = WideWidth(w, h, T, Num(hCamGetW, { cam }), Num(hCamGetH, { cam }));
+        double curW = Num(hCamGetW, { cam }), curH = Num(hCamGetH, { cam });
+        double nw = 0;
+        if (cam == Num(hViewGetCam, { 0 }) && IsWide(curW, curH, T) && !g_cine) {
+            // A step from the current size: from the game width a sizer read, or (first step)
+            // from the widened width read back. Either way a game-space width.
+            double gw = GameWidth(cam, curW, curH), wg = -1;
+            if (std::fabs(w - gw) <= 16) wg = w;
+            else if (std::fabs(w - curW) <= 16) wg = gw + (w - curW);
+            if (wg > 0) {
+                nw = WideWidth(std::round(h * kAspect169), h, T, 0, 0);
+                if (nw <= 0) nw = wg;
+                g_gameCam.cam = cam; g_gameCam.realW = nw; g_gameCam.gameW = wg;
+                int obj = ObjectOf(s);
+                if (obj >= 0 && g_sizers.insert(obj).second)
+                    LogLine("[uw] camera zoom by %s: steps in game width", ObjectNameOf(obj));
+                ShiftZoomTarget(s, nw - wg);
+            }
+        }
+        if (nw <= 0) {
+            nw = WideWidth(w, h, T, curW, curH);
+            if (nw > 0 && nw != w && cam == Num(hViewGetCam, { 0 })) { g_gameCam.cam = cam; g_gameCam.realW = nw; g_gameCam.gameW = w; }
+        }
         if (nw > 0 && nw != w) {
             RValue b[3] = { a[0], a[1], a[2] };
             rv_set_real(b[1], nw);
@@ -201,6 +275,11 @@ static void H_SurfResize(HookEntry* e, RValue* r, void* s, void* o, int argc, RV
         }
         return;
     }
+    CallOrig(e, r, s, o, argc, a);
+}
+
+static void H_CamPosLog(HookEntry* e, RValue* r, void* s, void* o, int argc, RValue* a) {
+    CamUseLog("set_pos", s);
     CallOrig(e, r, s, o, argc, a);
 }
 
@@ -236,7 +315,8 @@ static double PlayerObject() {
 static void FixViewCamera(bool active, double T) {
     if (!active && !g_surfTouched) return;
     double obj = PlayerObject();
-    if (obj < 0 || !hInstExists || Num(hInstExists, { obj }) == 0) return;
+    // Dialogues/cutscenes narrow a wide camera back to 16:9 also without the player (cutscene rooms).
+    if (!(active && g_cine) && (obj < 0 || !hInstExists || Num(hInstExists, { obj }) == 0)) return;
     double cam = Num(hViewGetCam, { 0 });
     if (cam < 0) return;
     double cw = Num(hCamGetW, { cam }), ch = Num(hCamGetH, { cam });
@@ -251,6 +331,7 @@ static void FixViewCamera(bool active, double T) {
     double rw = VarNum(hRoomW);
     if (rw >= nw) nx = std::max(0.0, std::min(nx, rw - nw));
     CallBuiltin(hCamSetSize, { cam, nw, ch });
+    g_gameCam.cam = cam; g_gameCam.realW = nw; g_gameCam.gameW = wide ? (Is169(cw, ch) ? cw : GameWidth(cam, cw, ch)) : nw;
     CallBuiltin(hCamSetPos, { cam, nx, cy });
     // The zoom stepping while inactive comes back every frame: log it once a second at most.
     static unsigned lastLog = 0;
@@ -315,7 +396,10 @@ static void H_GuiSize(HookEntry* e, RValue* r, void* s, void* o, int argc, RValu
     ConfigPoll();
     TimingTick();
     CheckRoom();
+    Census();
+    if (g_cfg.debug) { Warp(); DebugDeactivate(); }
     if (g_cfg.enabled) {
+        UpdateCinematic();
         CheckAspectChange();
         bool active = Active(&T);
         FixViewCamera(active, T);
@@ -363,6 +447,23 @@ static void H_GuiGetH(HookEntry* e, RValue* r, void* s, void* o, int argc, RValu
 static void H_CamQuery(HookEntry* e, RValue* r, void* s, void* o, int argc, RValue* a) {
     CheckRoom();
     CallOrig(e, r, s, o, argc, a);
+    if (g_cfg.logCalls) CamUseLog(e == hCamGetW ? "get_w" : e == hCamGetX ? "get_x" : e == hCamGetH ? "get_h" : "get_y", s);
+}
+
+// Debug (LogCalls): which object's code uses the view camera, per object and call kind: the
+// first use, then a count every 600 frames.
+static void CamUseLog(const char* what, void* self) {
+    static std::map<std::pair<std::string, int>, unsigned> counts;
+    static unsigned next = 600;
+    int obj = ObjectOf(self);
+    auto key = std::make_pair(std::string(what), obj);
+    if (counts[key]++ == 0) LogLine("[camuse] frame %u first %s by %s", g_frameNo, what, ObjectNameOf(obj));
+    if (g_frameNo >= next) {
+        next = g_frameNo + 600;
+        std::string s;
+        for (auto& kv : counts) { char b[160]; snprintf(b, sizeof b, " %s/%s=%u", kv.first.first.c_str(), ObjectNameOf(kv.first.second), kv.second); s += b; }
+        LogLine("[camuse] frame %u:%s", g_frameNo, s.c_str());
+    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -376,7 +477,9 @@ static HookEntry* hObjIndex;
 static HookEntry* hSprGetName;
 
 static double VisibleGuiWidth() { return g_gui.w + 2 * g_gui.offX; }
-static bool SpansGuiWidth(double x1, double x2) { return x1 <= 0.5 && x2 >= g_gui.w - 1.5; }
+// A draw over the whole 16:9 GUI width, to be widened over the side margins. Never while
+// pillarboxed (dialogue/cutscene): the margins are the black bars then, as in the original.
+static bool SpansGuiWidth(double x1, double x2) { return !g_cine && x1 <= 0.5 && x2 >= g_gui.w - 1.5; }
 
 static bool FillRect(HookEntry* e, RValue* r, void* s, void* o, int argc, RValue* a) {
     if (argc < 4) return false;
@@ -465,6 +568,181 @@ static int ObjectOf(void* self) {
 const char* ObjectNameOf(int obj) {
     LoadObjectNames();
     return obj >= 0 && obj < (int)g_objNames.size() ? g_objNames[obj].c_str() : "-";
+}
+
+// --- dialogues and cutscenes: pillarbox ----------------------------------------------------
+// While one of these objects exists (tick) or draws on the GUI (NoteCineDraw: dialogues stop the tick) the game shows a dialogue or cutscene, staged for 16:9
+// (black bars and boxes sized to the 16:9 view). [Ultrawide] Dialogues=pillarbox (default)
+// then gives the game back its 16:9 view: camera and application surface 16:9 (the runner
+// pillarboxes), GUI exactly as the original (no widened fills, HUD not moved).
+static const char* const kPillarboxObjects[] = {
+    "obj_dialogue_master",     // NPC dialogue: draws the 16:9 frame (verified 2026-12-13, Blightlands camp)
+    "obj_cutscene_fadeborder", // the same frame fading out for ~20 frames after a dialogue
+    "obj_cutscene_bars", "obj_cutscene_blackbars",
+};
+static std::vector<int> g_cineObjs;
+
+static std::vector<char> g_isCineObj;   // object index -> listed
+static ULONGLONG g_cineDrawTick = 0;     // last GUI draw by a listed object
+
+static void BuildCineObjs() {
+    static bool built = false;
+    if (built) return;
+    built = true;
+    std::vector<std::string> names;
+    if (!g_cfg.pillarboxObjects.empty()) {
+        std::string s = g_cfg.pillarboxObjects + ",";
+        size_t a = 0;
+        for (size_t b; (b = s.find(',', a)) != std::string::npos; a = b + 1) {
+            std::string n = s.substr(a, b - a);
+            while (!n.empty() && n.front() == ' ') n.erase(0, 1);
+            while (!n.empty() && n.back() == ' ') n.pop_back();
+            if (!n.empty()) names.push_back(n);
+        }
+    } else {
+        for (auto n : kPillarboxObjects) names.push_back(n);
+    }
+    for (auto& n : names) {
+        int i = ObjectIndex(n.c_str());
+        if (i >= 0) {
+            g_cineObjs.push_back(i);
+            if ((int)g_isCineObj.size() <= i) g_isCineObj.resize(i + 1, 0);
+            g_isCineObj[i] = 1;
+        } else LogLine("[uw] pillarbox object %s not found", n.c_str());
+    }
+}
+
+static void SetCine(bool cine, const char* why) {
+    if (cine == g_cine) return;
+    g_cine = cine;
+    LogLine("[uw] dialogue/cutscene %s%s%s", cine ? "on: pillarbox (" : "off", cine ? why : "", cine ? ")" : "");
+    double T;
+    bool active = Active(&T);
+    FixViewCamera(active, T);
+    ApplySurface();
+}
+
+// Dialogues deactivate the game's instances like the pause menu does, so the per-frame tick
+// (GlobalVariables) stops while one is open and can't see it. The dialogue's own GUI draws
+// still come through the draw hooks: a listed object drawing switches to pillarbox at once and
+// keeps the camera narrowed while the dialogue zooms.
+static void NoteCineDraw(void* self) {
+    if (!g_cfg.enabled || !g_cfg.dialoguePillarbox) return;
+    BuildCineObjs();
+    int obj = ObjectOf(self);
+    if (obj < 0 || obj >= (int)g_isCineObj.size() || !g_isCineObj[obj]) return;
+    ULONGLONG now = GetTickCount64();
+    bool fresh = now - g_cineDrawTick > 8;
+    g_cineDrawTick = now;
+    if (!g_cine) SetCine(true, g_objNames[obj].c_str());
+    else if (fresh) { double T; bool act = Active(&T); FixViewCamera(act, T); }
+}
+
+static void UpdateCinematic() {
+    BuildCineObjs();
+    bool cine = false;
+    const char* who = "";
+    if (g_cfg.dialoguePillarbox && hInstExists && hInstExists->orig)
+        for (int i : g_cineObjs) if (Num(hInstExists, { (double)i }) != 0) { cine = true; who = g_objNames[i].c_str(); break; }
+    if (!cine && g_cfg.dialoguePillarbox && g_cineDrawTick && GetTickCount64() - g_cineDrawTick < 300) cine = true;
+    SetCine(cine, who);
+}
+
+// [Debug] Census=1: object types that appear or disappear, every 10 frames (the first check
+// after a room change only takes a new baseline). Finds the objects of dialogues and events.
+// Debug ([Debug] WarpTo=<object name>): F7 puts the player 40 px left of the first instance
+// of that object (NPCs, merchants, bosses), to reach a screen without playing to it.
+static HookEntry *hVarInstGet, *hVarInstSet;
+static double InstVar(double inst, const char* name) {
+    RefString n = { name, 1 << 28, (int)strlen(name) };
+    RValue a[2] = { rv_real(inst), rv_real(0) };
+    a[1].rstr = &n; a[1].kind = VALUE_STRING;
+    RValue r = rv_real(NAN);
+    if (hVarInstGet && hVarInstGet->orig) hVarInstGet->orig(&r, nullptr, nullptr, 2, a);
+    return rv_is_number(r) ? rv_num(r) : NAN;
+}
+static void SetInstVar(double inst, const char* name, double v) {
+    RefString n = { name, 1 << 28, (int)strlen(name) };
+    RValue a[3] = { rv_real(inst), rv_real(0), rv_real(v) };
+    a[1].rstr = &n; a[1].kind = VALUE_STRING;
+    RValue r = rv_real(0);
+    if (hVarInstSet && hVarInstSet->orig) hVarInstSet->orig(&r, nullptr, nullptr, 3, a);
+}
+static HookEntry *hRoomGoto, *hDeactObj;
+
+// Debug ([Debug] Deactivate=obj,obj): keeps those objects deactivated (enemies that would kill
+// the player while a test script reaches an NPC). Every 10 frames.
+static void DebugDeactivate() {
+    if (g_cfg.deactivate.empty() || g_frameNo % 10 || !hDeactObj || !hDeactObj->orig) return;
+    std::string list = g_cfg.deactivate + ",";
+    for (size_t p = 0, q; (q = list.find(',', p)) != std::string::npos; p = q + 1) {
+        std::string name = list.substr(p, q - p);
+        double obj = name.empty() ? -1 : ObjectIndex(name.c_str());
+        if (obj >= 0 && Num(hInstExists, { obj }) != 0) CallBuiltin(hDeactObj, { obj });
+    }
+}
+static void Warp() {
+    static bool was = false, roomDone = false, autoDone = false;
+    static unsigned playerSince = 0;
+    static double room = -1;
+    if (g_cfg.warpTo.empty() && g_cfg.warpRoom < 0) return;
+    double pl = PlayerObject();
+    bool hasPlayer = pl >= 0 && Num(hInstExists, { pl }) != 0;
+    if (room != g_lastRoom) { room = g_lastRoom; playerSince = 0; }
+    if (!hasPlayer) playerSince = 0; else if (!playerSince) playerSince = g_frameNo;
+    bool f7 = (GetAsyncKeyState(VK_F7) & 0x8000) != 0;
+    bool press = f7 && !was;
+    was = f7;
+    if (!playerSince || g_frameNo - playerSince <= 120) { if (!press) return; }
+    else if (!roomDone && g_cfg.warpRoom >= 0) {
+        roomDone = true;
+        if (g_lastRoom != g_cfg.warpRoom) {
+            LogLine("[warp] room_goto(%d) from room %g", g_cfg.warpRoom, g_lastRoom);
+            CallBuiltin(hRoomGoto, { (double)g_cfg.warpRoom });
+            return;
+        }
+    } else if (!autoDone) { autoDone = true; press = true; }
+    if (!press || !hasPlayer) return;
+    // WarpTo is a comma list: the first object with an instance in this room.
+    std::string list = g_cfg.warpTo + ",";
+    for (size_t p = 0, q; (q = list.find(',', p)) != std::string::npos; p = q + 1) {
+        std::string name = list.substr(p, q - p);
+        double target = name.empty() ? -1 : ObjectIndex(name.c_str());
+        if (target < 0 || Num(hInstExists, { target }) == 0) { LogLine("[warp] %s: no instance in room %g", name.c_str(), g_lastRoom); continue; }
+        double x = InstVar(target, "x"), y = InstVar(target, "y");
+        LogLine("[warp] player %g,%g -> %s at %g,%g", InstVar(pl, "x"), InstVar(pl, "y"), name.c_str(), x, y);
+        if (std::isnan(x) || std::isnan(y)) return;
+        SetInstVar(pl, "x", x - 40);
+        SetInstVar(pl, "y", y);
+        return;
+    }
+}
+
+static void Census() {
+    static std::vector<char> had;
+    static double room = -1;
+    static unsigned next = 0;
+    if (!g_cfg.census || g_frameNo < next || !hInstExists || !hInstExists->orig) return;
+    next = g_frameNo + 10;
+    LoadObjectNames();
+    size_t n = g_objNames.size();
+    std::vector<char> now(n, 0);
+    for (size_t i = 0; i < n; i++) now[i] = Num(hInstExists, { (double)i }) != 0;
+    bool baseline = had.size() != n || room != g_lastRoom;
+    room = g_lastRoom;
+    if (baseline) {
+        unsigned c = 0;
+        for (char v : now) c += v;
+        LogLine("[census] frame %u room %g: %u object types", g_frameNo, g_lastRoom, c);
+    } else {
+        std::string add, del;
+        for (size_t i = 0; i < n; i++) {
+            if (now[i] && !had[i]) add += " +" + g_objNames[i];
+            if (!now[i] && had[i]) del += " -" + g_objNames[i];
+        }
+        if (!add.empty() || !del.empty()) LogLine("[census] frame %u:%s%s", g_frameNo, add.c_str(), del.c_str());
+    }
+    had.swap(now);
 }
 
 // --- HUD placement -------------------------------------------------------------------------
@@ -569,6 +847,7 @@ static int SpriteClass(int spr) {
 // How far HUD elements move towards their edge, in GUI units: the full way out to the edges
 // (or to the HudAspect width) for Hud=edges, half of it for Hud=between.
 static double HudOffset() {
+    if (g_cine) return 0; // pillarboxed: the HUD stays in the 16:9 picture
     double visW = VisibleGuiWidth();
     double hudW = g_cfg.hudAspect > 0 ? std::min(visW, g_gui.h * g_cfg.hudAspect) : visW;
     return std::round(std::max(0.0, (hudW - g_gui.w) / 2) * g_cfg.hudPos);
@@ -788,6 +1067,7 @@ static void H_GuiDraw(HookEntry* e, RValue* r, void* s, void* o, int argc, RValu
         CallOrig(e, r, s, o, argc, a);
         return;
     }
+    NoteCineDraw(s);
     if (d->fill && d->fill(e, r, s, o, argc, a)) return;
     if (g_cfg.logHud && d->x[0] < argc && d->y < argc) {
         bool text = strncmp(d->name, "draw_text", 9) == 0;
@@ -829,6 +1109,7 @@ static int __cdecl D_DrawSprFast(void* self, int spr, int sub, float x, float y)
     {
         ModTimer t;
         if (g_gui.centered && InGuiEvent()) {
+            NoteCineDraw(self);
             if (g_cfg.logHud) HudRecord(self, "draw_sprite*", x, y, spr);
             int side = HudSideOf(self, spr);
             if (side == SIDE_SPLIT || g_cfg.debug) {
@@ -859,6 +1140,7 @@ static int __cdecl D_DrawSprExtFast(void* self, int spr, int sub, float x, float
             AuditWorld(self, "draw_sprite_ext*", spr, l, r);
         }
     } else if (g_gui.centered) {
+        NoteCineDraw(self);
         bool filled = false;
         if (rot == 0 && xs > 0 && ys > 0) {
             double sw = Num(hSprW, { (double)spr });
@@ -944,7 +1226,7 @@ void UltrawideRegister() {
     hAppSurf = FindOnly("application_surface", true);
     hSurfW = FindOnly("surface_get_width");
     hSurfH = FindOnly("surface_get_height");
-    hCamSetPos = FindOnly("camera_set_view_pos");
+    hCamSetPos = g_cfg.logCalls ? AddFunc("camera_set_view_pos", H_CamPosLog) : FindOnly("camera_set_view_pos");
     hGuiMax = FindOnly("display_set_gui_maximize");
     hEventType = FindOnly("event_type", true);
     hEventNumber = FindOnly("event_number", true);
@@ -955,6 +1237,10 @@ void UltrawideRegister() {
     hObjExists = FindOnly("object_exists");
     hObjGetName = FindOnly("object_get_name");
     hInstExists = FindOnly("instance_exists");
+    hVarInstGet = FindOnly("variable_instance_get");
+    hRoomGoto = FindOnly("room_goto");
+    hDeactObj = FindOnly("instance_deactivate_object");
+    hVarInstSet = FindOnly("variable_instance_set");
     hObjIndex = FindOnly("object_index", true);
     hSprGetName = FindOnly("sprite_get_name");
 

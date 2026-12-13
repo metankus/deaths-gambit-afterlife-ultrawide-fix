@@ -520,3 +520,19 @@ void* InlineHookRva(uintptr_t rva, const char* sigHex, size_t steal, void* detou
     FlushInstructionCache(GetCurrentProcess(), target, steal);
     return tramp;
 }
+
+// Debug: the first n values on the stack that point into the gml code, as RVAs (call sites,
+// plus stale values), to tell apart which game code made a call.
+std::string RawChain(void** esp, int n) {
+    std::string out;
+    if (!g_gmlLo) return out;
+    char buf[16];
+    for (int i = 1, found = 0; i < 512 && found < n; i++) {
+        uintptr_t v = (uintptr_t)esp[i];
+        if (v < g_gmlLo || v >= g_gmlHi) continue;
+        snprintf(buf, sizeof buf, "%s%x", found ? "<" : "", (unsigned)(v - (uintptr_t)g_mod.base));
+        out += buf;
+        found++;
+    }
+    return out;
+}

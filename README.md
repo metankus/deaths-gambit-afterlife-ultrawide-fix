@@ -67,6 +67,9 @@ HudAspect=0      Width of the area the HUD spreads over with Hud=edges, as an
                  aspect ratio, e.g. 21:9, 2.0 or 16:10. 0 = the whole screen.
                  Useful on very wide screens to keep the HUD closer to the
                  center. Hud=between moves the HUD half of that distance.
+Dialogues=pillarbox  pillarbox = dialogues and cutscenes are shown in 16:9
+                 with black bars at the sides, like the original (default)
+                 wide = keep the wide view during them
 ```
 
 ```
@@ -74,7 +77,7 @@ HudAspect=0      Width of the area the HUD spreads over with Hud=edges, as an
 Log=1            1 = write a short ultrawide_log.txt into the game folder
 ```
 
-Hud and HudAspect can be changed while the game is running: save the file and
+Hud, HudAspect and Dialogues can be changed while the game is running: save the file and
 the HUD moves within about two seconds. Enabled and Log need a restart.
 The ini file is optional; without it the values above are used. Comments in
 the file must be on their own lines (starting with ;), not after a value.
@@ -138,6 +141,22 @@ The source code can be built with Visual Studio 2022 (C++ x86 build tools) by
 running build.bat; the result is build\version.dll.
 
 ## Changes
+
+### 1.2.2
+
+- Dialogues are now really shown in 16:9 with black bars at the sides. 1.2.1
+  missed them because the game pauses its objects while a dialogue is open; the
+  frame's fade-out after a dialogue is covered too.
+
+### 1.2.1
+
+- Camera zoom: the game zooms the camera out in some places (for example
+  when walking away from a statue after resting, or in big areas). With the
+  mod it stopped much too early and the view stayed close; it now zooms out
+  as far as in the original, showing the extra width at the sides.
+- Dialogues and cutscenes are shown in 16:9 with black bars at the sides
+  (new option Dialogues=pillarbox, default). This removes the black boxes that
+  stuck out at the sides during dialogues. Dialogues=wide keeps the wide view.
 
 ### 1.2.0
 

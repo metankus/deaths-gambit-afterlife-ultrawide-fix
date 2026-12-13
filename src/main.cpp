@@ -121,6 +121,22 @@ static void ReadConfig() {
     g_cfg.logHud = GetPrivateProfileIntW(L"Debug", L"LogHud", 0, ini) != 0;
     g_debugLogTiming = GetPrivateProfileIntW(L"Debug", L"LogTiming", 0, ini) != 0;
     g_debugGameSpeed = GetPrivateProfileIntW(L"Debug", L"GameSpeed", 0, ini);
+    g_cfg.census = g_cfg.debug && GetPrivateProfileIntW(L"Debug", L"Census", 0, ini) != 0;
+    wchar_t buf[1024];
+    GetPrivateProfileStringW(L"Ultrawide", L"Dialogues", L"pillarbox", buf, 64, ini);
+    g_cfg.dialoguePillarbox = _wcsicmp(buf, L"wide") != 0;
+    g_cfg.warpTo.clear();
+    g_cfg.deactivate.clear();
+    g_cfg.pillarboxObjects.clear();
+    g_cfg.warpRoom = g_cfg.debug ? GetPrivateProfileIntW(L"Debug", L"WarpRoom", -1, ini) : -1;
+    if (g_cfg.debug) {
+        GetPrivateProfileStringW(L"Debug", L"WarpTo", L"", buf, 1024, ini);
+        for (const wchar_t* p = buf; *p; p++) g_cfg.warpTo += (char)*p;
+        GetPrivateProfileStringW(L"Debug", L"Deactivate", L"", buf, 1024, ini);
+        for (const wchar_t* p = buf; *p; p++) g_cfg.deactivate += (char)*p;
+    }
+    GetPrivateProfileStringW(L"Debug", L"PillarboxObjects", L"", buf, 1024, ini);
+    for (const wchar_t* p = buf; *p; p++) g_cfg.pillarboxObjects += (char)*p;
     ReadHudConfig();
 }
 

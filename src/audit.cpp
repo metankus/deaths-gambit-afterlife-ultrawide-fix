@@ -128,8 +128,10 @@ static const PadKey kPadKeys[] = {
     { 32783, VK_NUMPAD4 }, { 32784, VK_NUMPAD6 },
 };
 static unsigned g_padCur = 0, g_padPrev = 0;
+static long long g_padSampled = 0;
 
 void FakePadFrame() {
+    g_padSampled = QpcNow();
     g_padPrev = g_padCur;
     g_padCur = 0;
     for (int i = 0; i < (int)(sizeof(kPadKeys) / sizeof(kPadKeys[0])); i++)
@@ -146,6 +148,10 @@ static void H_FakePad(HookEntry* e, RValue* r, void* self, void* other, int argc
     static std::map<std::pair<const char*, int>, bool> seen; // first query per (function, button/axis)
     bool& s = seen[{ e->name, argc >= 2 ? (int)rv_num(args[1]) : -1 }];
     if (!s) { s = true; LogLine("[audit] pad: %s(%s)", e->name, FormatArgs(argc, args).c_str()); }
+    // Dialogues deactivate GlobalVariables and with it the per-frame tick: sample here then
+    // (at most every 20 ms, so "pressed" still lasts a whole frame).
+    { static long long freq = 0; if (!freq) { LARGE_INTEGER f; QueryPerformanceFrequency(&f); freq = f.QuadPart; }
+      if (QpcNow() - g_padSampled > freq / 50) FakePadFrame(); }
     double dev = argc >= 1 ? rv_num(args[0]) : -1;
     const char* n = e->name;
     double v = 0;
