@@ -53,9 +53,18 @@ static unsigned g_frameNo = 0;        // counts display_set_gui_size calls (once
 static unsigned g_hbFrame = ~0u;      // last frame (g_frameNo) the HealthBar HUD drew on the GUI
 static void HudGateAudit();
 static bool g_cine = false;           // a dialogue/cutscene is on and [Ultrawide] Dialogues=pillarbox: 16:9
-static void UpdateCinematic();
+static void UpdateCinematic(bool fromDraw = false);
+static void TickFallback();
+static void RunPart(int i, void (*fn)());
+enum { P_ROOM, P_CENSUS, P_DEBUG, P_CINE, P_ASPECT, P_CAMERA, P_FALLBACK, P_COUNT };
 static void NoteCineDraw(void* self);
-static void FixViewCamera(bool active, double T);
+static void FixViewCamera(bool active, double T, bool force = false);
+static void DebugSpawn();
+static void DebugKill();
+static bool g_simStall = false;   // [Debug] Simulate=tickstall: the frame tick does nothing from the warp on
+static HookEntry *hActObj, *hRoomGoto, *hDeactObj, *hCreateDepth;
+static long long g_tickQpc = 0;   // last run of the per-frame tick (QPC)
+static double g_cineCam = -1, g_cineRoom = -1; // camera the pillarbox narrowed, and in which room
 static void ApplySurface();
 static void Census();
 static void Warp();
@@ -174,6 +183,7 @@ static void CheckRoom() {
     double room = VarNum(hRoom);
     if (room == g_lastRoom) return;
     g_lastRoom = room;
+    CrashFilterRearm();
     if (g_cfg.debug) AuditRoomChange(CurrentRoomName().c_str());
     OnRoomChange();
 }
@@ -301,6 +311,16 @@ static double PlayerObject() {
     return obj;
 }
 
+// The player in gameplay: obj_player, or obj_playerhorse while riding (the rider has no obj_player).
+static bool PlayerPresent() {
+    static double horse = -2;
+    if (horse == -2) horse = ObjectIndex("obj_playerhorse");
+    if (!hInstExists) return false;
+    double obj = PlayerObject();
+    return (obj >= 0 && Num(hInstExists, { obj }) != 0) || (horse >= 0 && Num(hInstExists, { horse }) != 0);
+}
+
+
 // While the player exists, the view 0 camera is the game's 16:9 view at the camera height,
 // widened to the window aspect while the mod is active (16:9 in rooms narrower than the wide
 // view), checked before every frame is drawn. That catches:
@@ -312,11 +332,11 @@ static double PlayerObject() {
 // Once the mod is inactive (16:9 window) but has widened something this session, a camera
 // wider than 16:9 goes back to 16:9. In a session where the mod never widened anything it
 // does nothing, exactly like the original game.
-static void FixViewCamera(bool active, double T) {
+static void FixViewCamera(bool active, double T, bool force) {
     if (!active && !g_surfTouched) return;
-    double obj = PlayerObject();
-    // Dialogues/cutscenes narrow a wide camera back to 16:9 also without the player (cutscene rooms).
-    if (!(active && g_cine) && (obj < 0 || !hInstExists || Num(hInstExists, { obj }) == 0)) return;
+    // Dialogues/cutscenes narrow a wide camera back to 16:9 also without the player (cutscene rooms);
+    // force: the camera the pillarbox narrowed goes back to wide also without the player.
+    if (!force && !(active && g_cine) && !PlayerPresent()) return;
     double cam = Num(hViewGetCam, { 0 });
     if (cam < 0) return;
     double cw = Num(hCamGetW, { cam }), ch = Num(hCamGetH, { cam });
@@ -330,6 +350,7 @@ static void FixViewCamera(bool active, double T) {
     double nx = cx - (nw - cw) / 2;
     double rw = VarNum(hRoomW);
     if (rw >= nw) nx = std::max(0.0, std::min(nx, rw - nw));
+    if (active && g_cine && !wide) { g_cineCam = cam; g_cineRoom = g_lastRoom; }
     CallBuiltin(hCamSetSize, { cam, nw, ch });
     g_gameCam.cam = cam; g_gameCam.realW = nw; g_gameCam.gameW = wide ? (Is169(cw, ch) ? cw : GameWidth(cam, cw, ch)) : nw;
     CallBuiltin(hCamSetPos, { cam, nx, cy });
@@ -387,24 +408,53 @@ static void DebugState() {
         obj >= 0 && Num(hInstExists, { obj }) != 0 ? "yes" : "no", g_lastRoom);
 }
 
+// Per-part isolation: each per-frame part runs under SEH; a part faulting 3 times within 600
+// frames is switched off for the session (one log line) and the rest keeps working.
+struct Part { const char* name; int faults; unsigned lastFault; bool off; };
+static Part g_parts[] = { { "room" }, { "census" }, { "debug" }, { "cinematic" }, { "aspect" }, { "camera" }, { "fallback" } };
+static int RunPartSeh(void (*fn)(), bool inject) {
+    __try {
+        if (inject) RaiseException(0xE0D60001, 0, 0, nullptr);
+        fn();
+        return 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return (int)GetExceptionCode();
+    }
+}
+static void RunPart(int i, void (*fn)()) {
+    Part& p = g_parts[i];
+    if (p.off) return;
+    // [Debug] Simulate=fault:<part>: that part faults every frame until it is switched off.
+    bool inject = g_cfg.debug && !g_cfg.simulate.empty() && SimHas(std::string("fault:") + p.name);
+    int code = RunPartSeh(fn, inject);
+    if (!code) return;
+    if (g_frameNo - p.lastFault > 600) p.faults = 0;
+    p.lastFault = g_frameNo;
+    if (++p.faults >= 3) { p.off = true; LogLine("[uw] part %s: fault %08X again, switched off for this session", p.name, (unsigned)code); }
+    else LogLine("[uw] part %s: fault %08X caught (%d)", p.name, (unsigned)code, p.faults);
+}
+
 static void H_GuiSize(HookEntry* e, RValue* r, void* s, void* o, int argc, RValue* a) {
     double T, W, H;
+    if (!g_simStall) {
     HudGateAudit();
     g_frameNo++;
+    g_tickQpc = QpcNow();
     if (g_cfg.debug && (g_frameNo % 600 == 300 || (g_stateIn > 0 && --g_stateIn == 0))) DebugState();
     AuditFrame();
     ConfigPoll();
     TimingTick();
-    CheckRoom();
-    Census();
-    if (g_cfg.debug) { Warp(); DebugDeactivate(); }
+    if (SimHas("crash")) { static unsigned n = 0; if (PlayerPresent() && ++n == 300) { LogLine("[simulate] crash"); *(volatile int*)nullptr = 1; } }
+    RunPart(P_ROOM, [] { CheckRoom(); });
+    RunPart(P_CENSUS, [] { Census(); });
+    if (g_cfg.debug) RunPart(P_DEBUG, [] { Warp(); DebugDeactivate(); DebugSpawn(); DebugKill(); });
     if (g_cfg.enabled) {
-        UpdateCinematic();
-        CheckAspectChange();
-        bool active = Active(&T);
-        FixViewCamera(active, T);
+        RunPart(P_CINE, [] { UpdateCinematic(); });
+        RunPart(P_ASPECT, [] { CheckAspectChange(); });
+        RunPart(P_CAMERA, [] { double T; bool active = Active(&T); FixViewCamera(active, T); });
     }
     HudDump();
+    }
     if (argc >= 2 && Active(&T, &W, &H) && hGuiMax && hGuiMax->orig) {
         double gw = rv_num(a[0]), gh = rv_num(a[1]);
         if (gw > 0 && gh > 0) {
@@ -615,11 +665,23 @@ static void BuildCineObjs() {
 static void SetCine(bool cine, const char* why) {
     if (cine == g_cine) return;
     g_cine = cine;
-    LogLine("[uw] dialogue/cutscene %s%s%s", cine ? "on: pillarbox (" : "off", cine ? why : "", cine ? ")" : "");
+    double simPl = -1;
+    if (!cine && SimHas("noplayer") && hDeactObj && hDeactObj->orig) {
+        simPl = PlayerObject();
+        CallBuiltin(hDeactObj, { simPl });
+        LogLine("[simulate] obj_player deactivated as the dialogue ends");
+    }
+    bool present = PlayerPresent();
+    if (cine) LogLine("[uw] dialogue/cutscene on: pillarbox (%s)", why);
+    else LogLine("[uw] dialogue/cutscene off (player %s, %s)", present ? "yes" : "no", why);
     double T;
     bool active = Active(&T);
-    FixViewCamera(active, T);
+    // Off: the camera the pillarbox narrowed goes back to wide at once, also when the player is
+    // missing right now (it stayed 16:9 until the next room otherwise, 2026-12-15 user report).
+    double cam = Num(hViewGetCam, { 0 });
+    FixViewCamera(active, T, !cine && cam == g_cineCam && g_lastRoom == g_cineRoom);
     ApplySurface();
+    if (simPl >= 0 && hActObj && hActObj->orig) CallBuiltin(hActObj, { simPl });
 }
 
 // Dialogues deactivate the game's instances like the pause menu does, so the per-frame tick
@@ -627,6 +689,7 @@ static void SetCine(bool cine, const char* why) {
 // still come through the draw hooks: a listed object drawing switches to pillarbox at once and
 // keeps the camera narrowed while the dialogue zooms.
 static void NoteCineDraw(void* self) {
+    RunPart(P_FALLBACK, TickFallback);
     if (!g_cfg.enabled || !g_cfg.dialoguePillarbox) return;
     BuildCineObjs();
     int obj = ObjectOf(self);
@@ -638,14 +701,36 @@ static void NoteCineDraw(void* self) {
     else if (fresh) { double T; bool act = Active(&T); FixViewCamera(act, T); }
 }
 
-static void UpdateCinematic() {
+static void UpdateCinematic(bool fromDraw) {
     BuildCineObjs();
     bool cine = false;
     const char* who = "";
     if (g_cfg.dialoguePillarbox && hInstExists && hInstExists->orig)
         for (int i : g_cineObjs) if (Num(hInstExists, { (double)i }) != 0) { cine = true; who = g_objNames[i].c_str(); break; }
     if (!cine && g_cfg.dialoguePillarbox && g_cineDrawTick && GetTickCount64() - g_cineDrawTick < 300) cine = true;
-    SetCine(cine, who);
+    SetCine(cine, cine ? who : fromDraw ? "from draw hooks, frame tick stalled" : "frame tick");
+}
+
+// The frame tick runs in GlobalVariables' Pre-Draw. Dialogues and pause deactivate it on purpose,
+// but some cutscenes may leave it inactive into gameplay (reactivating only instances near the
+// view): then the GUI draw hooks keep the camera right, every 10 ms at most.
+static void TickFallback() {
+    if (!g_cfg.enabled || !g_tickQpc) return;
+    static long long freq = 0, last = 0;
+    static bool logged = false;
+    if (!freq) { LARGE_INTEGER f; QueryPerformanceFrequency(&f); freq = f.QuadPart; }
+    long long now = QpcNow();
+    if (now - g_tickQpc < freq / 10) { logged = false; return; }
+    if (now - last < freq / 100) return;
+    last = now;
+    if (!logged && !g_cine && now - g_tickQpc > freq && PlayerPresent()) { // 1 s: room changes skip a few ticks
+        logged = true;
+        LogLine("[uw] frame tick stalled in gameplay (room %g): camera kept from the draw hooks", g_lastRoom);
+    }
+    UpdateCinematic(true);
+    double T;
+    bool act = Active(&T);
+    FixViewCamera(act, T);
 }
 
 // [Debug] Census=1: object types that appear or disappear, every 10 frames (the first check
@@ -668,7 +753,63 @@ static void SetInstVar(double inst, const char* name, double v) {
     RValue r = rv_real(0);
     if (hVarInstSet && hVarInstSet->orig) hVarInstSet->orig(&r, nullptr, nullptr, 3, a);
 }
-static HookEntry *hRoomGoto, *hDeactObj;
+
+// Debug ([Debug] Spawn=obj,obj): creates those objects next to the player once, 4 s after the
+// player is in the WarpRoom (or the first room): screens normally reached only by story events.
+// Debug ([Debug] Kill=<variable>): 6 s after arriving, sets that variable of the player to 0 (or
+// of global when the player has none) to reach the death screen without a fight.
+static void DebugKill() {
+    static bool done = false;
+    static unsigned since = 0;
+    static double room = -1;
+    if (done || g_cfg.kill.empty()) return;
+    double pl = PlayerObject();
+    if (room != g_lastRoom) { room = g_lastRoom; since = 0; }
+    if (pl < 0 || Num(hInstExists, { pl }) == 0 || (g_cfg.warpRoom >= 0 && g_lastRoom != g_cfg.warpRoom)) { since = 0; return; }
+    if (!since) since = g_frameNo;
+    if (g_frameNo - since < 360) return;
+    done = true;
+    // Comma list of names; each is looked up on the player, the GlobalVariables object and global.
+    // The first one found is set to 0.
+    static double gv = -2; if (gv == -2) gv = ObjectIndex("GlobalVariables");
+    std::string list = g_cfg.kill + ",";
+    bool set = false;
+    for (size_t p = 0, q; (q = list.find(',', p)) != std::string::npos; p = q + 1) {
+        std::string v = list.substr(p, q - p);
+        if (v.empty()) continue;
+        double where[3] = { pl, gv, -5 };
+        const char* names[3] = { "player", "GlobalVariables", "global" };
+        for (int i = 0; i < 3; i++) {
+            if (where[i] == -1) continue;
+            double val = InstVar(where[i], v.c_str());
+            LogLine("[kill] %s.%s = %g%s", names[i], v.c_str(), val, !set && !std::isnan(val) ? " -> 0" : "");
+            if (!set && !std::isnan(val)) { SetInstVar(where[i], v.c_str(), 0); set = true; }
+        }
+    }
+}
+
+static void DebugSpawn() {
+    static bool done = false;
+    static unsigned since = 0;
+    static double room = -1;
+    if (done || g_cfg.spawn.empty() || !hCreateDepth || !hCreateDepth->orig) return;
+    double pl = PlayerObject();
+    if (room != g_lastRoom) { room = g_lastRoom; since = 0; }
+    if (pl < 0 || Num(hInstExists, { pl }) == 0 || (g_cfg.warpRoom >= 0 && g_lastRoom != g_cfg.warpRoom)) { since = 0; return; }
+    if (!since) since = g_frameNo;
+    if (g_frameNo - since < 240) return;
+    done = true;
+    double x = InstVar(pl, "x"), y = InstVar(pl, "y");
+    std::string list = g_cfg.spawn + ",";
+    for (size_t p = 0, q; (q = list.find(',', p)) != std::string::npos; p = q + 1) {
+        std::string name = list.substr(p, q - p);
+        double obj = name.empty() ? -1 : ObjectIndex(name.c_str());
+        if (obj < 0) { if (!name.empty()) LogLine("[spawn] %s: no such object", name.c_str()); continue; }
+        double id = Num(hCreateDepth, { x, y - 40, -15000, obj });
+        double vis = InstVar(id, "visible");
+        LogLine("[spawn] %s at %g,%g -> instance %g (visible %g)", name.c_str(), x, y - 40, id, vis);
+    }
+}
 
 // Debug ([Debug] Deactivate=obj,obj): keeps those objects deactivated (enemies that would kill
 // the player while a test script reaches an NPC). Every 10 frames.
@@ -714,6 +855,7 @@ static void Warp() {
         if (std::isnan(x) || std::isnan(y)) return;
         SetInstVar(pl, "x", x - 40);
         SetInstVar(pl, "y", y);
+        if (SimHas("tickstall")) { g_simStall = true; LogLine("[simulate] frame tick stopped (as if GlobalVariables stayed inactive)"); }
         return;
     }
 }
@@ -758,6 +900,9 @@ static const HudObject kHudObjects[] = {
     { "obj_buffui", SIDE_SPLIT },
     { "obj_currency_ui", SIDE_SPLIT },
     { "obj_autosave_ui", SIDE_SPLIT },
+    // New-ability tutorial popups: draw the ability icon at its HUD slot, so they move with it.
+    { "obj_abilityicon_tutorial", SIDE_SPLIT },
+    { "obj_abilityicon_tutorial2", SIDE_SPLIT },
 };
 static std::vector<signed char> g_objSide; // object index -> SIDE_*
 
@@ -1054,6 +1199,20 @@ static const DrawDesc kDraws[] = {
 #undef X1
 #undef X2
 
+// Parked UI net (checklist row 4): a non-HUD GUI element lying wholly outside the 16:9 GUI is
+// off-screen in the original game; here the side margins are visible, so it is not drawn.
+static bool ParkedOutside(void* self, int spr, double l, double r) {
+    if (!(r <= 0.5 || l >= g_gui.w - 0.5) || r - l > g_gui.w) return false;
+    static std::set<std::pair<int, int>> seen;
+    int obj = ObjectOf(self);
+    if (seen.size() < 64 && seen.insert({ obj, spr }).second) {
+        LoadObjectNames();
+        LogLine("[uw] parked GUI element not drawn: %s sprite %d x %g..%g",
+            obj >= 0 && obj < (int)g_objNames.size() ? g_objNames[obj].c_str() : "?", spr, l, r);
+    }
+    return true;
+}
+
 static void H_GuiDraw(HookEntry* e, RValue* r, void* s, void* o, int argc, RValue* a) {
     const DrawDesc* d = (const DrawDesc*)e->user;
     if (!d || argc > 16) { CallOrig(e, r, s, o, argc, a); return; }
@@ -1082,6 +1241,14 @@ static void H_GuiDraw(HookEntry* e, RValue* r, void* s, void* o, int argc, RValu
         if (side == SIDE_SPLIT) side = SplitSide(l, rr);
     }
     double shift = ShiftFor(side);
+    if (side == SIDE_NONE && d->x[0] < argc && (sprite || d->x[1] >= 0 || strncmp(d->name, "draw_surface", 12) == 0)) {
+        double ax = rv_num(a[d->x[0]]);
+        if (ax < 0 || ax > g_gui.w) {
+            double l, rr;
+            DrawExtent(d->name, argc, a, d->x, &l, &rr);
+            if (ParkedOutside(s, sprite ? (int)rv_num(a[0]) : -1, l, rr)) return;
+        }
+    }
     if (shift == 0) { CallOrig(e, r, s, o, argc, a); return; }
     RValue b[16];
     for (int i = 0; i < argc; i++) b[i] = a[i];
@@ -1117,6 +1284,11 @@ static int __cdecl D_DrawSprFast(void* self, int spr, int sub, float x, float y)
                 SpriteExtent(spr, x, 1, &l, &r);
                 if (g_cfg.debug) AuditGui(self, "draw_sprite*", spr, l, r, y);
                 if (side == SIDE_SPLIT) side = SplitSide(l, r);
+            }
+            if (side == SIDE_NONE && (x < 0 || x > g_gui.w)) {
+                double l, r;
+                SpriteExtent(spr, x, 1, &l, &r);
+                if (ParkedOutside(self, spr, l, r)) return 0;
             }
             x += (float)ShiftFor(side);
         } else if (g_cfg.debug && g_gui.centered && InWorldDrawEvent()) {
@@ -1186,6 +1358,12 @@ static int __cdecl D_DrawSprExtFast(void* self, int spr, int sub, float x, float
                 if (g_cfg.debug) AuditGui(self, "draw_sprite_ext*", spr, l, r, y);
                 if (side == SIDE_SPLIT) side = SplitSide(l, r);
             }
+            if (side == SIDE_NONE && rot == 0 && (x < 0 || x > g_gui.w)) {
+                double l, r;
+                SpriteExtent(spr, x, xs, &l, &r);
+                if (l > r) std::swap(l, r);
+                if (ParkedOutside(self, spr, l, r)) return 0;
+            }
             x += (float)ShiftFor(side);
         }
     }
@@ -1240,6 +1418,8 @@ void UltrawideRegister() {
     hVarInstGet = FindOnly("variable_instance_get");
     hRoomGoto = FindOnly("room_goto");
     hDeactObj = FindOnly("instance_deactivate_object");
+    hCreateDepth = FindOnly("instance_create_depth");
+    hActObj = FindOnly("instance_activate_object");
     hVarInstSet = FindOnly("variable_instance_set");
     hObjIndex = FindOnly("object_index", true);
     hSprGetName = FindOnly("sprite_get_name");
@@ -1261,6 +1441,11 @@ void UltrawideRegister() {
 }
 
 void UltrawidePostInstall() {
+    if (SimHas("miss:fastpaths")) {
+        LogLine("[simulate] fast paths treated as changed by a game update");
+        LogLine("[uw] fast paths: draw_sprite NOT hooked, draw_sprite_ext NOT hooked, draw_rectangle NOT hooked");
+        return;
+    }
     g_drawSprFast = (TDrawSprFast)InlineHookRva(0xBE50120, "56 8b 74 24 10 85 f6 79 13 8b 4c 24 08 e8", 5,
         (void*)D_DrawSprFast);
     g_drawSprExtFast = (TDrawSprExtFast)InlineHookRva(0xBE50190, "56 8b 74 24 10 85 f6 79 13 8b 4c 24", 5,

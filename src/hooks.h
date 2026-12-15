@@ -49,6 +49,7 @@ HookEntry* FindOnly(const char* name, bool isVar = false); // resolve original, 
 
 bool InitModule();
 int InstallHooks(); // returns number of entries resolved
+extern const char* g_simMissName;
 
 // Time spent in the mod's own code ([Debug] Debug=1). Handlers run with the clock started by
 // the dispatcher; calling the game's original through CallOrig pauses it, so only the mod's

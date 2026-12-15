@@ -2,6 +2,7 @@
 #include "log.h"
 #include "ultrawide.h"
 #include <windows.h>
+#include <dbghelp.h>
 #include <string>
 
 void LoadRealVersionDll();
@@ -127,6 +128,9 @@ static void ReadConfig() {
     g_cfg.dialoguePillarbox = _wcsicmp(buf, L"wide") != 0;
     g_cfg.warpTo.clear();
     g_cfg.deactivate.clear();
+    g_cfg.spawn.clear();
+    g_cfg.kill.clear();
+    g_cfg.simulate.clear();
     g_cfg.pillarboxObjects.clear();
     g_cfg.warpRoom = g_cfg.debug ? GetPrivateProfileIntW(L"Debug", L"WarpRoom", -1, ini) : -1;
     if (g_cfg.debug) {
@@ -134,6 +138,12 @@ static void ReadConfig() {
         for (const wchar_t* p = buf; *p; p++) g_cfg.warpTo += (char)*p;
         GetPrivateProfileStringW(L"Debug", L"Deactivate", L"", buf, 1024, ini);
         for (const wchar_t* p = buf; *p; p++) g_cfg.deactivate += (char)*p;
+        GetPrivateProfileStringW(L"Debug", L"Simulate", L"", buf, 1024, ini);
+        for (const wchar_t* p = buf; *p; p++) g_cfg.simulate += (char)*p;
+        GetPrivateProfileStringW(L"Debug", L"Spawn", L"", buf, 1024, ini);
+        for (const wchar_t* p = buf; *p; p++) g_cfg.spawn += (char)*p;
+        GetPrivateProfileStringW(L"Debug", L"Kill", L"", buf, 1024, ini);
+        for (const wchar_t* p = buf; *p; p++) g_cfg.kill += (char)*p;
     }
     GetPrivateProfileStringW(L"Debug", L"PillarboxObjects", L"", buf, 1024, ini);
     for (const wchar_t* p = buf; *p; p++) g_cfg.pillarboxObjects += (char)*p;
@@ -174,18 +184,117 @@ static void H_BareTick(HookEntry* e, RValue* r, void* s, void* o, int argc, RVal
     CallOrig(e, r, s, o, argc, a);
 }
 
+// Init only inside the game exe (other programs may load a version.dll from this folder too) and
+// only once per process.
+static bool HostOk() {
+    wchar_t exe[MAX_PATH];
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    const wchar_t* n = wcsrchr(exe, L'\\');
+    n = n ? n + 1 : exe;
+    if (_wcsicmp(n, L"deathsgambit397.exe") != 0) return false;
+    wchar_t name[64];
+    wsprintfW(name, L"Local\\DeathsGambitUltrawide_%lu", GetCurrentProcessId());
+    HANDLE m = CreateMutexW(nullptr, FALSE, name);
+    return !(m && GetLastError() == ERROR_ALREADY_EXISTS);
+}
+
+// Files the mod writes (log, crash dump) go to the game folder, or to
+// %LOCALAPPDATA%\DeathsGambitUltrawide when that is not writable.
+static wchar_t g_outDir[MAX_PATH];
+static bool g_outFallback = false;
+static void UseFallbackDir() {
+    DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", g_outDir, MAX_PATH - 40);
+    if (!n || n >= MAX_PATH - 40) { g_outDir[0] = 0; return; }
+    lstrcatW(g_outDir, L"\\DeathsGambitUltrawide");
+    CreateDirectoryW(g_outDir, nullptr);
+    lstrcatW(g_outDir, L"\\");
+    g_outFallback = true;
+}
+
+// Crash dump: any crash of the game process leaves ultrawide_crash.dmp and a log line, then the
+// game's own handling continues (previous filter).
+static LPTOP_LEVEL_EXCEPTION_FILTER g_prevFilter = nullptr;
+static LONG WINAPI CrashFilter(EXCEPTION_POINTERS* ep) {
+    static volatile LONG once = 0;
+    if (InterlockedExchange(&once, 1) == 0) {
+        void* addr = ep->ExceptionRecord->ExceptionAddress;
+        HMODULE m = nullptr;
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCWSTR)addr, &m);
+        wchar_t mod[MAX_PATH] = L"?";
+        if (m) GetModuleFileNameW(m, mod, MAX_PATH);
+        const wchar_t* mn = wcsrchr(mod, L'\\');
+        LogLine("[crash] exception %08X at %p (%ls+%X), writing ultrawide_crash.dmp", ep->ExceptionRecord->ExceptionCode, addr,
+            mn ? mn + 1 : mod, (unsigned)((uintptr_t)addr - (uintptr_t)m));
+        typedef BOOL(WINAPI* TDump)(HANDLE, DWORD, HANDLE, MINIDUMP_TYPE, PMINIDUMP_EXCEPTION_INFORMATION,
+            PMINIDUMP_USER_STREAM_INFORMATION, PMINIDUMP_CALLBACK_INFORMATION);
+        HMODULE dh = LoadLibraryW(L"dbghelp.dll");
+        TDump dump = dh ? (TDump)GetProcAddress(dh, "MiniDumpWriteDump") : nullptr;
+        wchar_t path[MAX_PATH];
+        lstrcpyW(path, g_outDir);
+        lstrcatW(path, L"ultrawide_crash.dmp");
+        HANDLE f = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (dump && f != INVALID_HANDLE_VALUE) {
+            MINIDUMP_EXCEPTION_INFORMATION mei = { GetCurrentThreadId(), ep, FALSE };
+            BOOL ok = dump(GetCurrentProcess(), GetCurrentProcessId(), f, MiniDumpNormal, &mei, nullptr, nullptr);
+            LogLine("[crash] dump %s", ok ? "written" : "failed");
+        }
+        if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+    }
+    return g_prevFilter ? g_prevFilter(ep) : EXCEPTION_CONTINUE_SEARCH;
+}
+
+// The runner (and overlays) install their own filter after start-up: re-arm ours on room changes,
+// chaining to whatever was there.
+void CrashFilterRearm() {
+    LPTOP_LEVEL_EXCEPTION_FILTER prev = SetUnhandledExceptionFilter(CrashFilter);
+    if (prev != CrashFilter) {
+        g_prevFilter = prev;
+        static int n = 0;
+        if (n++ < 4) LogLine("crash handler re-armed (replaced %p)", (void*)prev);
+    }
+}
+
+// [Debug] the game's own show_debug_message output in the mod log (capped).
+static void H_DebugMsg(HookEntry* e, RValue* r, void* s, void* o, int argc, RValue* a) {
+    static int n = 0;
+    if (argc >= 1 && n < 2000) { n++; LogLine("[game] %s", FormatRV(a[0]).c_str()); }
+    CallOrig(e, r, s, o, argc, a);
+}
+
 static void Init() {
     GetModuleFileNameW(nullptr, g_gameDir, MAX_PATH);
     wchar_t* slash = wcsrchr(g_gameDir, L'\\');
     if (slash) slash[1] = 0;
     ReadConfig();
+    lstrcpyW(g_outDir, g_gameDir);
+    bool simReadOnly = SimHas("readonly");
     if (g_cfg.log || g_cfg.logCalls) {
         wchar_t logPath[MAX_PATH];
         lstrcpyW(logPath, g_gameDir);
         lstrcatW(logPath, L"ultrawide_log.txt");
-        LogOpen(logPath);
+        if (simReadOnly || !LogOpen(logPath)) {
+            UseFallbackDir();
+            lstrcpyW(logPath, g_outDir);
+            lstrcatW(logPath, L"ultrawide_log.txt");
+            LogOpen(logPath);
+        }
     }
     LogLine("Death's Gambit: Afterlife ultrawide fix v" UW_VERSION ", enabled=%d debug=%d", g_cfg.enabled, g_cfg.debug);
+    {
+        auto* dos = (IMAGE_DOS_HEADER*)GetModuleHandleW(nullptr);
+        auto* nt = (IMAGE_NT_HEADERS*)((BYTE*)dos + dos->e_lfanew);
+        LogLine("host deathsgambit397.exe pid %lu, exe timestamp %08X, screen %dx%d%s", GetCurrentProcessId(),
+            nt->FileHeader.TimeDateStamp, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN),
+            g_outFallback ? ", files in %LOCALAPPDATA%\\DeathsGambitUltrawide (game folder not writable)" : "");
+    }
+    if (g_cfg.debug) {
+        static std::string missName;
+        std::string list = g_cfg.simulate + ",";
+        for (size_t p = 0, q; (q = list.find(',', p)) != std::string::npos; p = q + 1)
+            if (list.compare(p, 5, "miss:") == 0 && list.substr(p, q - p) != "miss:fastpaths") missName = list.substr(p + 5, q - p - 5);
+        if (!missName.empty()) g_simMissName = missName.c_str();
+    }
+    g_prevFilter = SetUnhandledExceptionFilter(CrashFilter);
     if (!InitModule()) { LogLine("module sections not found, mod disabled"); return; }
 
     hRoomVar = FindOnly("room", true);
@@ -194,6 +303,7 @@ static void Init() {
     if (g_cfg.logCalls) RegisterLogHooks();
     if (g_debugLogTiming || g_debugGameSpeed > 0) TimingRegister();
     if (g_cfg.enabled && g_cfg.debug) AuditRegister();
+    if (g_cfg.debug) AddFunc("show_debug_message", H_DebugMsg);
     if (!g_cfg.enabled && (g_debugLogTiming || g_debugGameSpeed > 0 || g_cfg.fakePad)) {
         AddFunc("display_set_gui_size", H_BareTick);
         AddFunc("view_get_camera", H_BareRoom);
@@ -216,7 +326,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(inst);
         LoadRealVersionDll();
-        Init();
+        if (HostOk()) Init();
     } else if (reason == DLL_PROCESS_DETACH) {
         if (g_logCalls) DumpCallSummary();
         LogClose();

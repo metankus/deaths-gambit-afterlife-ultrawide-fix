@@ -9,10 +9,11 @@ static CRITICAL_SECTION g_cs;
 static bool g_csInit = false;
 static DWORD g_t0 = 0;
 
-void LogOpen(const wchar_t* path) {
+bool LogOpen(const wchar_t* path) {
     if (!g_csInit) { InitializeCriticalSection(&g_cs); g_csInit = true; }
     g_file = _wfsopen(path, L"w", _SH_DENYWR);
     g_t0 = GetTickCount();
+    return g_file != nullptr;
 }
 
 void LogLine(const char* fmt, ...) {

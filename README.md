@@ -130,6 +130,12 @@ rendering in memory. Heuristic scanners sometimes flag this technique. The full 
 Please report it with a screenshot, your monitor resolution, the in-game
 resolution and the ultrawide_log.txt file from the game folder.
 
+**The game crashed.**
+
+The mod writes ultrawide_crash.dmp next to ultrawide_log.txt (game folder,
+or %LOCALAPPDATA%\DeathsGambitUltrawide if the game folder is read-only).
+Please attach both files to the report.
+
 ## How it works
 
 version.dll is a proxy of the Windows system library. When the game starts it
@@ -141,6 +147,20 @@ The source code can be built with Visual Studio 2022 (C++ x86 build tools) by
 running build.bat; the result is build\version.dll.
 
 ## Changes
+
+### 1.3.0
+
+- The view sometimes stayed 16:9 with black bars after a story cutscene
+  (until resting at a statue). It now always returns to the wide view when
+  the scene ends.
+- Tutorial pop-ups for a new ability now point at the ability's slot where
+  the HUD shows it, not at its original 16:9 position.
+- Interface parts that the game keeps off-screen are no longer visible at the
+  sides (e.g. a button icon left of the title screen).
+- Safer: the mod only starts inside the game itself, a fault in one part
+  switches off just that part, a crash leaves ultrawide_crash.dmp for bug
+  reports, and the log goes to %LOCALAPPDATA%\DeathsGambitUltrawide when the
+  game folder is read-only.
 
 ### 1.2.2
 

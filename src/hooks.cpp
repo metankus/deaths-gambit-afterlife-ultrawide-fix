@@ -173,6 +173,8 @@ struct Site {
     uintptr_t callTarget;
 };
 
+const char* g_simMissName = nullptr; // [Debug] Simulate=miss:<builtin>: resolve it as if a game update removed it
+
 int InstallHooks() {
     // 1) Resolve every wanted name string.
     std::unordered_map<uintptr_t, std::vector<HookEntry*>> byName;
@@ -206,6 +208,7 @@ int InstallHooks() {
     int resolved = 0;
     for (size_t idx = 0; idx < g_hooks.size(); idx++) {
         HookEntry* e = g_hooks[idx];
+        if (g_simMissName && strcmp(e->name, g_simMissName) == 0) { LogLine("[simulate] %s treated as not found", e->name); LogLine("[scan] could not resolve %s", e->name); continue; }
         std::vector<Site> cands;
         for (auto a : e->nameAddrs) { auto it = sites.find(a); if (it != sites.end()) cands.insert(cands.end(), it->second.begin(), it->second.end()); }
         if (cands.empty()) { LogLine("[scan] no registration for %s", e->name); continue; }
