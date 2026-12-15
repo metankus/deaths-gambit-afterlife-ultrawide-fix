@@ -56,7 +56,8 @@ static bool g_cine = false;           // a dialogue/cutscene is on and [Ultrawid
 static void UpdateCinematic(bool fromDraw = false);
 static void TickFallback();
 static void RunPart(int i, void (*fn)());
-enum { P_ROOM, P_CENSUS, P_DEBUG, P_CINE, P_ASPECT, P_CAMERA, P_FALLBACK, P_COUNT };
+enum { P_ROOM, P_CENSUS, P_DEBUG, P_CINE, P_ASPECT, P_CAMERA, P_FALLBACK, P_GLARE, P_COUNT };
+static void SyncGlare();
 static void NoteCineDraw(void* self);
 static void FixViewCamera(bool active, double T, bool force = false);
 static void DebugSpawn();
@@ -194,13 +195,14 @@ static void CheckRoom() {
 // The game's zoom objects (obj_aldwynn_zoomout1 after resting at a statue, zoom blocks, boss
 // arenas) step the camera "width += 2, height += 1" from its current size until the camera
 // width (a global the game reads back every frame) passes the instance variable
-// cam_wview_target. With the widened width the original zoom-out ends at once, at a smaller
+// zoomamount (var 0x1BC4B). With the widened width the original zoom-out ends at once, at a smaller
 // height. So the steps are taken in the game's 16:9 width (tracked here), the wide camera
 // follows at the same height, and the zooming instance's target moves by the same
 // difference, so the zoom ends at the height of the original.
+static double GlobalNum(const char* name); // [Debug] CamTrace
 static struct { double cam = -1, realW = 0, gameW = 0; } g_gameCam;
 static std::set<int> g_sizers;
-static const int kVarCamTarget = 0x1BC4B; // cam_wview_target, this game build
+static const int kVarCamTarget = 0x1BC4B; // zoomamount (the zoom target width), this game build
 
 static double GameWidth(double cam, double realW, double h) {
     if (g_gameCam.cam == cam && g_gameCam.realW == realW) return g_gameCam.gameW;
@@ -267,6 +269,13 @@ static void H_CamSetSize(HookEntry* e, RValue* r, void* s, void* o, int argc, RV
             CallOrig(e, r, s, o, argc, a);
         }
         if (cam == Num(hViewGetCam, { 0 })) ApplySurface();
+        if (g_cfg.camTrace > 0 && cam == Num(hViewGetCam, { 0 })) {
+            static int traced = 0;
+            if (traced++ < g_cfg.camTrace)
+                LogLine("[camtrace] f%u %s asks %gx%g (cur %gx%g) -> %gx%g game w %g, globals view_w %g view_h %g%s", g_frameNo,
+                    ObjectNameOf(ObjectOf(s)), w, h, curW, curH, Num(hCamGetW, { cam }), Num(hCamGetH, { cam }), g_gameCam.gameW,
+                    GlobalNum("view_w"), GlobalNum("view_h"), g_cine ? " cine" : "");
+        }
         return;
     }
     CallOrig(e, r, s, o, argc, a);
@@ -411,7 +420,7 @@ static void DebugState() {
 // Per-part isolation: each per-frame part runs under SEH; a part faulting 3 times within 600
 // frames is switched off for the session (one log line) and the rest keeps working.
 struct Part { const char* name; int faults; unsigned lastFault; bool off; };
-static Part g_parts[] = { { "room" }, { "census" }, { "debug" }, { "cinematic" }, { "aspect" }, { "camera" }, { "fallback" } };
+static Part g_parts[] = { { "room" }, { "census" }, { "debug" }, { "cinematic" }, { "aspect" }, { "camera" }, { "fallback" }, { "glare" } };
 static int RunPartSeh(void (*fn)(), bool inject) {
     __try {
         if (inject) RaiseException(0xE0D60001, 0, 0, nullptr);
@@ -452,6 +461,7 @@ static void H_GuiSize(HookEntry* e, RValue* r, void* s, void* o, int argc, RValu
         RunPart(P_CINE, [] { UpdateCinematic(); });
         RunPart(P_ASPECT, [] { CheckAspectChange(); });
         RunPart(P_CAMERA, [] { double T; bool active = Active(&T); FixViewCamera(active, T); });
+        RunPart(P_GLARE, SyncGlare);
     }
     HudDump();
     }
@@ -624,7 +634,7 @@ const char* ObjectNameOf(int obj) {
 // While one of these objects exists (tick) or draws on the GUI (NoteCineDraw: dialogues stop the tick) the game shows a dialogue or cutscene, staged for 16:9
 // (black bars and boxes sized to the 16:9 view). [Ultrawide] Dialogues=pillarbox (default)
 // then gives the game back its 16:9 view: camera and application surface 16:9 (the runner
-// pillarboxes), GUI exactly as the original (no widened fills, HUD not moved).
+// pillarboxes), GUI as the original (no widened fills) except the HUD, which keeps its place.
 static const char* const kPillarboxObjects[] = {
     "obj_dialogue_master",     // NPC dialogue: draws the 16:9 frame (verified 2026-12-13, Blightlands camp)
     "obj_cutscene_fadeborder", // the same frame fading out for ~20 frames after a dialogue
@@ -754,6 +764,57 @@ static void SetInstVar(double inst, const char* name, double v) {
     if (hVarInstSet && hVarInstSet->orig) hVarInstSet->orig(&r, nullptr, nullptr, 3, a);
 }
 
+// Global variables by name (variable_global_get/set): NaN when missing or not a number.
+static HookEntry *hGlobGet, *hGlobSet;
+static double GlobalNum(const char* name) {
+    RefString n = { name, 1 << 28, (int)strlen(name) };
+    RValue a[1] = { rv_real(0) };
+    a[0].rstr = &n; a[0].kind = VALUE_STRING;
+    RValue r = rv_real(NAN);
+    if (hGlobGet && hGlobGet->orig) hGlobGet->orig(&r, nullptr, nullptr, 1, a);
+    return rv_is_number(r) ? rv_num(r) : NAN;
+}
+static void SetGlobalNum(const char* name, double v) {
+    RefString n = { name, 1 << 28, (int)strlen(name) };
+    RValue a[2] = { rv_real(0), rv_real(v) };
+    a[0].rstr = &n; a[0].kind = VALUE_STRING;
+    RValue r = rv_real(0);
+    if (hGlobSet && hGlobSet->orig) hGlobSet->orig(&r, nullptr, nullptr, 2, a);
+}
+
+// Glare lighting (obj_glare_controller: Aldwynn sewers, Garde Tum, Journey's End, Blightlands cave...).
+// glr_init stores the light map size GLR_WIDTH x GLR_HEIGHT from the view once, at the controller's
+// Create; every frame glr_render draws the light map for the whole current view (globals view_x/y/w/h,
+// which obj_game_init copies from the camera in Begin Step), and glr_draw (controller Draw) stretches
+// it to GLR_WIDTH x GLR_HEIGHT at the view corner (draw_surface_stretched). A 16:9 size stored before
+// the camera was widened squeezes the darkness into the left 16:9 part: it ends short of the right
+// edge (2026-12-15 user report, sewers). So GLR keeps the game's height and gets the aspect of the
+// view glr_render uses, but only between 16:9 and the wide aspect (other mismatches are the game's).
+static void SyncGlare() {
+    static double obj = -2, lastSet = 0, lastWide = 0;
+    if (obj == -2) {
+        obj = ObjectIndex("obj_glare_controller");
+        if (obj < 0) LogLine("[uw] obj_glare_controller not found: glare light map left as is");
+    }
+    if (obj < 0 || !hGlobGet || !hGlobGet->orig || !hGlobSet || !hGlobSet->orig || Num(hInstExists, { obj }) == 0) return;
+    double gw = GlobalNum("GLR_WIDTH"), gh = GlobalNum("GLR_HEIGHT");
+    double vw = GlobalNum("view_w"), vh = GlobalNum("view_h");
+    if (!(gw > 0 && gh > 0 && vw > 0 && vh > 0)) return; // NaN (missing / not a number) fails too
+    double T;
+    if (Active(&T)) lastWide = T; // also after the window went 16:9, a wide size stored earlier goes back
+    auto ours = [&](double a) {
+        return std::fabs(a - kAspect169) < 0.03 || (lastWide > 0 && std::fabs(a - lastWide) < 0.03) ||
+            (lastSet > 0 && std::fabs(a - lastSet) < 0.03);
+    };
+    double ga = gw / gh, va = vw / vh;
+    if (std::fabs(ga - va) < 0.005 || !ours(ga) || !ours(va)) return;
+    double nw = std::round(gh * va);
+    if (nw == gw) return;
+    SetGlobalNum("GLR_WIDTH", nw);
+    lastSet = va;
+    LogLine("[uw] glare light map %gx%g -> %gx%g (view %gx%g)", gw, gh, nw, gh, vw, vh);
+}
+
 // Debug ([Debug] Spawn=obj,obj): creates those objects next to the player once, 4 s after the
 // player is in the WarpRoom (or the first room): screens normally reached only by story events.
 // Debug ([Debug] Kill=<variable>): 6 s after arriving, sets that variable of the player to 0 (or
@@ -849,6 +910,9 @@ static void Warp() {
     for (size_t p = 0, q; (q = list.find(',', p)) != std::string::npos; p = q + 1) {
         std::string name = list.substr(p, q - p);
         double target = name.empty() ? -1 : ObjectIndex(name.c_str());
+        // The game deactivates instances far from the view (room 59: the Gaian boss trigger while
+        // the player arrives at the other end), and instance_exists skips deactivated ones.
+        if (target >= 0 && hActObj && hActObj->orig) CallBuiltin(hActObj, { target });
         if (target < 0 || Num(hInstExists, { target }) == 0) { LogLine("[warp] %s: no instance in room %g", name.c_str(), g_lastRoom); continue; }
         double x = InstVar(target, "x"), y = InstVar(target, "y");
         LogLine("[warp] player %g,%g -> %s at %g,%g", InstVar(pl, "x"), InstVar(pl, "y"), name.c_str(), x, y);
@@ -996,8 +1060,10 @@ static int SpriteClass(int spr) {
 
 // How far HUD elements move towards their edge, in GUI units: the full way out to the edges
 // (or to the HudAspect width) for Hud=edges, half of it for Hud=between.
+// Also while pillarboxed (dialogue/cutscene): the HUD keeps its place over the black bars
+// instead of jumping into the 16:9 picture and back ~1 s after the dialogue ends (the
+// fade-out frame + the 300 ms draw grace keep g_cine on; user report 2026-12-15).
 static double HudOffset() {
-    if (g_cine) return 0; // pillarboxed: the HUD stays in the 16:9 picture
     double visW = VisibleGuiWidth();
     double hudW = g_cfg.hudAspect > 0 ? std::min(visW, g_gui.h * g_cfg.hudAspect) : visW;
     return std::round(std::max(0.0, (hudW - g_gui.w) / 2) * g_cfg.hudPos);
@@ -1426,6 +1492,8 @@ void UltrawideRegister() {
     hCreateDepth = FindOnly("instance_create_depth");
     hActObj = FindOnly("instance_activate_object");
     hVarInstSet = FindOnly("variable_instance_set");
+    hGlobGet = FindOnly("variable_global_get");
+    hGlobSet = FindOnly("variable_global_set");
     hObjIndex = FindOnly("object_index", true);
     hSprGetName = FindOnly("sprite_get_name");
 

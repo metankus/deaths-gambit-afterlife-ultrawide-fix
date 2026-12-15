@@ -133,6 +133,7 @@ static void ReadConfig() {
     g_cfg.simulate.clear();
     g_cfg.pillarboxObjects.clear();
     g_cfg.warpRoom = g_cfg.debug ? GetPrivateProfileIntW(L"Debug", L"WarpRoom", -1, ini) : -1;
+    g_cfg.camTrace = g_cfg.debug ? GetPrivateProfileIntW(L"Debug", L"CamTrace", 0, ini) : 0;
     if (g_cfg.debug) {
         GetPrivateProfileStringW(L"Debug", L"WarpTo", L"", buf, 1024, ini);
         for (const wchar_t* p = buf; *p; p++) g_cfg.warpTo += (char)*p;
@@ -272,6 +273,11 @@ static void Init() {
         wchar_t logPath[MAX_PATH];
         lstrcpyW(logPath, g_gameDir);
         lstrcatW(logPath, L"ultrawide_log.txt");
+        // Keep the previous session's log (a relaunch overwrote the 12-15 Gaian fight log).
+        wchar_t prevPath[MAX_PATH];
+        lstrcpyW(prevPath, g_gameDir);
+        lstrcatW(prevPath, L"ultrawide_log_prev.txt");
+        if (!simReadOnly) MoveFileExW(logPath, prevPath, MOVEFILE_REPLACE_EXISTING);
         if (simReadOnly || !LogOpen(logPath)) {
             UseFallbackDir();
             lstrcpyW(logPath, g_outDir);

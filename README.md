@@ -68,7 +68,8 @@ HudAspect=0      Width of the area the HUD spreads over with Hud=edges, as an
                  Useful on very wide screens to keep the HUD closer to the
                  center. Hud=between moves the HUD half of that distance.
 Dialogues=pillarbox  pillarbox = dialogues and cutscenes are shown in 16:9
-                 with black bars at the sides, like the original (default)
+                 with black bars at the sides, like the original; the
+                 HUD keeps its place (default)
                  wide = keep the wide view during them
 ```
 
@@ -84,7 +85,8 @@ the file must be on their own lines (starting with ;), not after a value.
 
 ## Uninstall
 
-Delete version.dll, ultrawide.ini and ultrawide_log.txt from the game folder.
+Delete version.dll, ultrawide.ini, ultrawide_log.txt and ultrawide_log_prev.txt
+from the game folder.
 The mod does not modify any game files or saves, so it can be added or removed
 at any time.
 
@@ -115,9 +117,8 @@ at any time.
 No. The game's logic runs per frame (timers, attacks and movement are counted
 in frames), so running it at 120 FPS makes the whole game run twice as fast.
 For smoother motion on a high refresh rate monitor you can use variable
-refresh rate (FreeSync / G-Sync)
-or a refresh rate that is a multiple of 60 (e.g. 120 Hz).
-Those are independent of this mod.
+refresh rate (FreeSync / G-Sync) or a refresh rate that is a multiple of 60
+(e.g. 120 Hz). Those are independent of this mod.
 
 **My antivirus complains about version.dll.**
 
@@ -147,6 +148,16 @@ The source code can be built with Visual Studio 2022 (C++ x86 build tools) by
 running build.bat; the result is build\version.dll.
 
 ## Changes
+
+### 1.3.2
+
+- In the sewers, Garde Tum and other dark areas with lighting, the darkness
+  overlay ended short of the right edge (a dark band like a vignette). It now
+  covers the whole width.
+- The HUD no longer jumps to its original 16:9 position during dialogues and
+  cutscenes (and stays there for about a second after them). It keeps the
+  position set by Hud=.
+- The log of the previous game session is kept as ultrawide_log_prev.txt.
 
 ### 1.3.1
 
