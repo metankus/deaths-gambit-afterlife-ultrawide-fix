@@ -148,6 +148,13 @@ running build.bat; the result is build\version.dll.
 
 ## Changes
 
+### 1.3.1
+
+- The soul-energy tutorial ("Attack enemies to gain energy.") now points at
+  the energy bar where the HUD shows it, not at its original 16:9 position.
+- The saving icon in the top right corner now moves with the right-hand HUD
+  during gameplay.
+
 ### 1.3.0
 
 - The view sometimes stayed 16:9 with black bars after a story cutscene

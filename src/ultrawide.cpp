@@ -903,6 +903,11 @@ static const HudObject kHudObjects[] = {
     // New-ability tutorial popups: draw the ability icon at its HUD slot, so they move with it.
     { "obj_abilityicon_tutorial", SIDE_SPLIT },
     { "obj_abilityicon_tutorial2", SIDE_SPLIT },
+    // Found by the GUI-object sweep (tools\gm_static\guiobjs.js + yycx86scan.js, 1.3.1):
+    // the soul-energy tutorial arrow points at the energy meter (spr_tutorial_arrow2 at 400,176),
+    // and the saving icon sits in the top right corner (spr_save_icon at 1700,100).
+    { "obj_energymeter_tutorial", SIDE_SPLIT },
+    { "obj_save_ui", SIDE_SPLIT },
 };
 static std::vector<signed char> g_objSide; // object index -> SIDE_*
 

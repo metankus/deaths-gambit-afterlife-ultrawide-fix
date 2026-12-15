@@ -1,7 +1,7 @@
 #pragma once
 #include <string>
 
-#define UW_VERSION "1.3.0"
+#define UW_VERSION "1.3.1"
 
 // [Debug] Simulate list contains this token (debug only).
 inline bool SimHas(const std::string& tok);
