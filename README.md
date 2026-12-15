@@ -155,9 +155,8 @@ running build.bat; the result is build\version.dll.
   the scene ends.
 - Tutorial pop-ups for a new ability now point at the ability's slot where
   the HUD shows it, not at its original 16:9 position.
-- Interface parts that the game keeps off-screen are no longer visible at the
-  sides (e.g. a button icon left of the title screen).
-- Safer: the mod only starts inside the game itself, a fault in one part
+- Safer: the mod only starts inside the game itself, interface parts the game
+  keeps off-screen can never show at the sides, a fault in one part
   switches off just that part, a crash leaves ultrawide_crash.dmp for bug
   reports, and the log goes to %LOCALAPPDATA%\DeathsGambitUltrawide when the
   game folder is read-only.
