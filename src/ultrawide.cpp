@@ -10,6 +10,7 @@
 //   * maps the GUI to a centered 16:9 area of the window and extends full-width GUI fills
 //     (fades, cinematic bars) to the screen edges.
 #include "ultrawide.h"
+#include "camview.h"
 #include "hooks.h"
 #include "log.h"
 #include <windows.h>
@@ -180,10 +181,12 @@ static void OnRoomChange() {
     ApplySurface();
 }
 
+static void ForgetGameCam();
 static void CheckRoom() {
     double room = VarNum(hRoom);
     if (room == g_lastRoom) return;
     g_lastRoom = room;
+    ForgetGameCam();
     CrashFilterRearm();
     if (g_cfg.debug) AuditRoomChange(CurrentRoomName().c_str());
     OnRoomChange();
@@ -192,6 +195,10 @@ static void CheckRoom() {
 // ---------------------------------------------------------------------------------------
 // Hooks
 
+// Two layers: 1.3.3 runs every event that sizes the camera on a 16:9 camera of its own (RunCameraEvent below). What
+// follows is the older layer in H_CamSetSize. It still handles code outside those events (room start, scripts, cutscene
+// cameras) and is the fallback when an event could not be hooked.
+//
 // The game's zoom objects (obj_aldwynn_zoomout1 after resting at a statue, zoom blocks, boss
 // arenas) step the camera "width += 2, height += 1" from its current size until the camera
 // width (a global the game reads back every frame) passes the instance variable
@@ -199,15 +206,23 @@ static void CheckRoom() {
 // height. So the steps are taken in the game's 16:9 width (tracked here), the wide camera
 // follows at the same height, and the zooming instance's target moves by the same
 // difference, so the zoom ends at the height of the original.
-static double GlobalNum(const char* name); // [Debug] CamTrace
-static struct { double cam = -1, realW = 0, gameW = 0; } g_gameCam;
+static double GlobalNum(const char* name);
+static struct { double cam = -1, realW = 0, realH = 0, gameW = 0, realX = NAN, gameX = 0; } g_gameCam;
+static void ForgetGameCam() { g_gameCam.cam = -1; }
+static void TrackGameCam(double cam, double realW, double realH, double gameW) {
+    g_gameCam.cam = cam; g_gameCam.realW = realW; g_gameCam.realH = realH; g_gameCam.gameW = gameW;
+    g_gameCam.realX = NAN; // position unknown (CameraScope adds it)
+}
 static std::set<int> g_sizers;
 static const int kVarCamTarget = 0x1BC4B; // zoomamount (the zoom target width), this game build
 
 static double GameWidth(double cam, double realW, double h) {
-    if (g_gameCam.cam == cam && g_gameCam.realW == realW) return g_gameCam.gameW;
+    if (g_gameCam.cam == cam && g_gameCam.realW == realW && std::fabs(g_gameCam.realH - h) < 0.01) return g_gameCam.gameW;
     return std::round(h * kAspect169);
 }
+
+// The camera an event of g_camEvents works on while it runs: the 16:9 view of the game (camview.h).
+static struct { bool on = false, touched = false; double cam = -1; camview::View v{}; } g_scope;
 
 // The instance variable slot the game code itself uses: CInstance vtable[1](id).
 static RValue* InstVarRef(void* inst, int id) {
@@ -235,6 +250,12 @@ static void ShiftZoomTarget(void* inst, double offset) {
 static void H_CamSetSize(HookEntry* e, RValue* r, void* s, void* o, int argc, RValue* a) {
     double T;
     if (g_cfg.logCalls) CamUseLog("set_size", s);
+    if (g_scope.on && argc >= 3 && rv_num(a[0]) == g_scope.cam) {
+        g_scope.v.w = (float)rv_num(a[1]); g_scope.v.h = (float)rv_num(a[2]); // the runner stores floats
+        g_scope.touched = true;
+        rv_set_real(*r, 0);
+        return;
+    }
     if (argc >= 3 && Active(&T)) {
         CheckRoom();
         double w = rv_num(a[1]), h = rv_num(a[2]);
@@ -250,7 +271,7 @@ static void H_CamSetSize(HookEntry* e, RValue* r, void* s, void* o, int argc, RV
             if (wg > 0) {
                 nw = WideWidth(std::round(h * kAspect169), h, T, 0, 0);
                 if (nw <= 0) nw = wg;
-                g_gameCam.cam = cam; g_gameCam.realW = nw; g_gameCam.gameW = wg;
+                TrackGameCam(cam, nw, h, wg);
                 int obj = ObjectOf(s);
                 if (obj >= 0 && g_sizers.insert(obj).second)
                     LogLine("[uw] camera zoom by %s: steps in game width", ObjectNameOf(obj));
@@ -259,7 +280,7 @@ static void H_CamSetSize(HookEntry* e, RValue* r, void* s, void* o, int argc, RV
         }
         if (nw <= 0) {
             nw = WideWidth(w, h, T, curW, curH);
-            if (nw > 0 && nw != w && cam == Num(hViewGetCam, { 0 })) { g_gameCam.cam = cam; g_gameCam.realW = nw; g_gameCam.gameW = w; }
+            if (nw > 0 && nw != w && cam == Num(hViewGetCam, { 0 })) TrackGameCam(cam, nw, h, w);
         }
         if (nw > 0 && nw != w) {
             RValue b[3] = { a[0], a[1], a[2] };
@@ -297,8 +318,14 @@ static void H_SurfResize(HookEntry* e, RValue* r, void* s, void* o, int argc, RV
     CallOrig(e, r, s, o, argc, a);
 }
 
-static void H_CamPosLog(HookEntry* e, RValue* r, void* s, void* o, int argc, RValue* a) {
-    CamUseLog("set_pos", s);
+static void H_CamSetPos(HookEntry* e, RValue* r, void* s, void* o, int argc, RValue* a) {
+    if (g_scope.on && argc >= 3 && rv_num(a[0]) == g_scope.cam) {
+        g_scope.v.x = (float)rv_num(a[1]); g_scope.v.y = (float)rv_num(a[2]);
+        g_scope.touched = true;
+        rv_set_real(*r, 0);
+        return;
+    }
+    if (g_cfg.logCalls) CamUseLog("set_pos", s);
     CallOrig(e, r, s, o, argc, a);
 }
 
@@ -361,7 +388,7 @@ static void FixViewCamera(bool active, double T, bool force) {
     if (rw >= nw) nx = std::max(0.0, std::min(nx, rw - nw));
     if (active && g_cine && !wide) { g_cineCam = cam; g_cineRoom = g_lastRoom; }
     CallBuiltin(hCamSetSize, { cam, nw, ch });
-    g_gameCam.cam = cam; g_gameCam.realW = nw; g_gameCam.gameW = wide ? (Is169(cw, ch) ? cw : GameWidth(cam, cw, ch)) : nw;
+    TrackGameCam(cam, nw, ch, wide ? (Is169(cw, ch) ? cw : GameWidth(cam, cw, ch)) : nw);
     CallBuiltin(hCamSetPos, { cam, nx, cy });
     // The zoom stepping while inactive comes back every frame: log it once a second at most.
     static unsigned lastLog = 0;
@@ -505,6 +532,10 @@ static void H_GuiGetH(HookEntry* e, RValue* r, void* s, void* o, int argc, RValu
 }
 
 static void H_CamQuery(HookEntry* e, RValue* r, void* s, void* o, int argc, RValue* a) {
+    if (g_scope.on && e != hViewGetCam && argc >= 1 && rv_num(a[0]) == g_scope.cam) {
+        rv_set_real(*r, e == hCamGetW ? g_scope.v.w : e == hCamGetH ? g_scope.v.h : e == hCamGetX ? g_scope.v.x : g_scope.v.y);
+        return;
+    }
     CheckRoom();
     CallOrig(e, r, s, o, argc, a);
     if (g_cfg.logCalls) CamUseLog(e == hCamGetW ? "get_w" : e == hCamGetX ? "get_x" : e == hCamGetH ? "get_h" : "get_y", s);
@@ -813,6 +844,134 @@ static void SyncGlare() {
     SetGlobalNum("GLR_WIDTH", nw);
     lastSet = va;
     LogLine("[uw] glare light map %gx%g -> %gx%g (view %gx%g)", gw, gh, nw, gh, vw, vh);
+}
+
+// ---------------------------------------------------------------------------------------
+// Events that size the camera
+
+// Every object event of this game build that sets the view size (recon\gaian_zoom\camsweep.py; what is left out and
+// why: recon\gaian_zoom\README.md). SPLIT: spells that cut the screen into columns.
+enum { CAM_SIZE, CAM_SPLIT };
+static struct CamEvent { const char* name; int kind; TEvent orig; bool logged; } g_camEvents[] = {
+    { "obj_Amulvaro_Step_1" }, { "obj_aldwynn_zoomin1_Step_0" }, { "obj_aldwynn_zoomin1_speed_Step_2" },
+    { "obj_aldwynn_zoomout1_Step_0" }, { "obj_aldwynn_zoomout1_varspeed_Step_0" },
+    { "obj_avatar_2nd_vados_fight_Other_4" }, { "obj_avatar_mouth_Step_0" }, { "obj_camzoomer_Step_0" },
+    { "obj_crow_boss_Step_1" }, { "obj_death_soulsteal_Step_2" }, { "obj_death_zoomin_Step_0" }, { "obj_door_zoomin_Step_0" },
+    { "obj_fg_zoomin_Step_0" }, { "obj_finalboss_Step_0" }, { "obj_foursplit_creator_Destroy_0" },
+    { "obj_gaian_head_zoomout_Step_0" }, { "obj_gaian_head_zoomout_Destroy_0" },
+    { "obj_gardetum_hub_zoomout_Step_0" }, { "obj_gardetum_hub_zoomout_Destroy_0" },
+    { "obj_humanoid_Step_0" }, { "obj_humanoid_Step_2" }, { "obj_intro6_controller_Step_0" },
+    { "obj_intro_horseriding_controller_Step_0" }, { "obj_levelup_UI_Create_0" }, { "obj_levelup_UI_Step_0" },
+    { "obj_levelup_UI_Destroy_0" }, { "obj_phoenix_phase2_Step_0" }, { "obj_player_horse_startscene_Step_0" },
+    { "obj_player_horse_startscene_Destroy_0" }, { "obj_targetcamcontroller_Step_0" }, { "obj_vados_pan_end_Alarm_0" },
+    { "obj_vados_pan_end_Alarm_2" }, { "obj_vados_zoom_fix_Other_10" }, { "obj_yummenikki_teleport_Step_0" },
+    { "obj_zoomin_template_Step_0" }, { "obj_zoomout_template_Step_0" },
+    { "obj_splitscreen_Step_0", CAM_SPLIT }, { "obj_foursplit_creator_Step_0", CAM_SPLIT },
+    { "obj_foursplitspell_creator_Step_0", CAM_SPLIT }, { "obj_clonespell_creator_Step_0", CAM_SPLIT },
+};
+
+static camview::View RealView(double cam) {
+    return { Num(hCamGetX, { cam }), Num(hCamGetY, { cam }), Num(hCamGetW, { cam }), Num(hCamGetH, { cam }) };
+}
+static const char* const kViewGlobals[4] = { "view_x", "view_y", "view_w", "view_h" };
+static void SetViewGlobals(const double v[4]) { for (int i = 0; i < 4; i++) SetGlobalNum(kViewGlobals[i], v[i]); }
+
+struct CameraScope {
+    const CamEvent& ev;
+    double T, cam;
+    camview::View real, game;
+    double globals[4];      // as the event found them
+    bool on = false;
+
+    explicit CameraScope(const CamEvent& e) : ev(e) {
+        ModTimer t;
+        // Dialogues are shown in 16:9 anyway; an event started by another one shares its view.
+        if (g_scope.on || !Active(&T) || !hGlobSet || !hGlobSet->orig) return;
+        CheckRoom();
+        if (g_cine) return;
+        cam = Num(hViewGetCam, { 0 });
+        real = RealView(cam);
+        if (cam < 0 || !(real.w > 0 && real.h > 0)) return;
+        for (int i = 0; i < 4; i++) if (std::isnan(globals[i] = GlobalNum(kViewGlobals[i]))) return;
+        bool tracked = g_gameCam.cam == cam && g_gameCam.realW == real.w && std::fabs(g_gameCam.realH - real.h) < 0.01;
+        double gameW = tracked ? g_gameCam.gameW : IsWide(real.w, real.h, T) ? std::round(real.h * kAspect169) : real.w;
+        game = camview::ToGame(real, gameW);
+        // At a room edge the wide picture is pushed inside; the game's own position is the one it left.
+        if (tracked && g_gameCam.realX == real.x) game.x = g_gameCam.gameX;
+        const double g[4] = { game.x, game.y, game.w, game.h };
+        SetViewGlobals(g);
+        g_scope.v = game; g_scope.cam = cam; g_scope.touched = false; g_scope.on = on = true;
+    }
+
+    ~CameraScope() {
+        if (!on) return;
+        ModTimer t;
+        g_scope.on = false;
+        const camview::View v = g_scope.v;
+        if (!g_scope.touched || !(v.w > 0 && v.h > 0)) { SetViewGlobals(globals); return; }
+        // A step that ends where it began must not move the camera (rounding).
+        camview::View n = v.x == game.x && v.y == game.y && v.w == game.w && v.h == game.h ? real
+            : camview::ToReal(v, T, VarNum(hRoomW));
+        if (n.w != real.w || n.h != real.h) CallBuiltin(hCamSetSize, { cam, n.w, n.h });
+        if (n.x != real.x || n.y != real.y) CallBuiltin(hCamSetPos, { cam, n.x, n.y });
+        n = RealView(cam); // as stored
+        TrackGameCam(cam, n.w, n.h, v.w);
+        g_gameCam.realX = n.x; g_gameCam.gameX = v.x;
+        const double g[4] = { n.x, n.y, n.w, n.h };
+        SetViewGlobals(g);
+        ApplySurface();
+        if (!ev.logged) { const_cast<CamEvent&>(ev).logged = true; LogLine("[uw] camera sized by %s: 16:9 view for it, wide picture", ev.name); }
+        if (g_cfg.camTrace > 0) {
+            static int traced = 0;
+            if (traced++ < g_cfg.camTrace)
+                LogLine("[camtrace] f%u %s: game %gx%g -> %gx%g, camera %gx%g -> %gx%g at %g,%g", g_frameNo, ev.name,
+                    game.w, game.h, v.w, v.h, real.w, real.h, n.w, n.h, n.x, n.y);
+        }
+    }
+    CameraScope(const CameraScope&) = delete;
+};
+
+static int g_splitDepth = 0;
+
+static void RunCameraEvent(int idx, void* self, void* other) {
+    const CamEvent& ev = g_camEvents[idx];
+    if (ev.kind == CAM_SPLIT) {
+        struct Depth { Depth() { g_splitDepth++; } ~Depth() { g_splitDepth--; } } d;
+        ev.orig(self, other);
+        return;
+    }
+    CameraScope scope(ev);
+    ev.orig(self, other);
+}
+
+// __view_set(property, view, value) stores the ASKED value in the global view_w. The split-screen spells ask for a
+// width of 1000 or 1100, then the height, and cut view_w into columns, while the column pictures are cut from the
+// wide surface: they need the width the camera really got, once both are set.
+typedef RValue* (__cdecl* TScript)(void* self, void* other, RValue* res, int argc, RValue** args);
+static TScript g_viewSet;
+static RValue* __cdecl D_ViewSet(void* self, void* other, RValue* res, int argc, RValue** args) {
+    bool height = g_splitDepth > 0 && argc >= 3 && args && rv_num(*args[0]) == 3 && rv_num(*args[1]) == 0; // e__VW.HView, view 0
+    RValue* r = g_viewSet(self, other, res, argc, args);
+    double T;
+    if (height && !g_scope.on && !g_cine && Active(&T)) {
+        double cam = Num(hViewGetCam, { 0 }), w = Num(hCamGetW, { cam });
+        if (IsWide(w, Num(hCamGetH, { cam }), T)) SetGlobalNum("view_w", w);
+    }
+    return r;
+}
+
+static void InstallCameraEvents() {
+    if (SimHas("miss:camevents")) { LogLine("[simulate] camera events treated as changed by a game update"); return; }
+    InitSymbols();
+    g_eventHandler = RunCameraEvent;
+    int n = 0, all = (int)(sizeof g_camEvents / sizeof *g_camEvents);
+    for (int i = 0; i < all; i++) {
+        g_camEvents[i].orig = HookGmlEvent((std::string("gml_Object_") + g_camEvents[i].name).c_str(), i);
+        if (g_camEvents[i].orig) n++;
+    }
+    uintptr_t vs = GmlFunction("gml_Script___view_set");
+    g_viewSet = vs ? (TScript)InlineHookRva(vs - (uintptr_t)g_mod.base, kGmlPrologue, 5, (void*)D_ViewSet) : nullptr;
+    LogLine("[uw] camera events: %d of %d hooked, split screen %s", n, all, g_viewSet ? "ok" : "NOT hooked");
 }
 
 // Debug ([Debug] Spawn=obj,obj): creates those objects next to the player once, 4 s after the
@@ -1475,7 +1634,7 @@ void UltrawideRegister() {
     hAppSurf = FindOnly("application_surface", true);
     hSurfW = FindOnly("surface_get_width");
     hSurfH = FindOnly("surface_get_height");
-    hCamSetPos = g_cfg.logCalls ? AddFunc("camera_set_view_pos", H_CamPosLog) : FindOnly("camera_set_view_pos");
+    hCamSetPos = AddFunc("camera_set_view_pos", H_CamSetPos);
     hGuiMax = FindOnly("display_set_gui_maximize");
     hEventType = FindOnly("event_type", true);
     hEventNumber = FindOnly("event_number", true);
@@ -1514,6 +1673,7 @@ void UltrawideRegister() {
 }
 
 void UltrawidePostInstall() {
+    InstallCameraEvents();
     if (SimHas("miss:fastpaths")) {
         LogLine("[simulate] fast paths treated as changed by a game update");
         LogLine("[uw] fast paths: draw_sprite NOT hooked, draw_sprite_ext NOT hooked, draw_rectangle NOT hooked");

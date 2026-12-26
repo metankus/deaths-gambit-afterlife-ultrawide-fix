@@ -2,11 +2,16 @@
 
 [![Download](https://img.shields.io/github/v/release/metankus/deaths-gambit-afterlife-ultrawide-fix?label=download&style=flat-square)](https://github.com/metankus/deaths-gambit-afterlife-ultrawide-fix/releases/latest) [![Downloads](https://img.shields.io/github/downloads/metankus/deaths-gambit-afterlife-ultrawide-fix/total?style=flat-square)](https://github.com/metankus/deaths-gambit-afterlife-ultrawide-fix/releases)
 
+**Version 1.3.3 is UNTESTED IN-GAME:** its camera change was checked only against the game's code and in an offline test. If something looks wrong, use [version 1.3.2](https://github.com/metankus/deaths-gambit-afterlife-ultrawide-fix/releases/tag/v1.3.2) and please report it.
+
 An **ultrawide / widescreen fix for Death's Gambit: Afterlife** on PC. It makes the game fill 21:9 screens (3440x1440, 2560x1080) and wider ones without stretching: the camera shows more of the world (Hor+), pixels stay square and sharp, the gameplay HUD moves towards the screen edges and menus, inventory and map stay in the centered 16:9 area.
 
 **[Download the latest version](https://github.com/metankus/deaths-gambit-afterlife-ultrawide-fix/releases/latest)** (the `.zip` under Assets) and extract it into the game folder. Details below.
 
 ![Death's Gambit: Afterlife Ultrawide Fix at 3440x1440](images/screenshot.png)
+
+Makes Death's Gambit: Afterlife fill ultrawide screens (21:9, e.g. 3440x1440 or
+2560x1080) without stretching the image.
 
 ## What it does
 
@@ -94,6 +99,8 @@ at any time.
 
 - Made for the Steam version of Death's Gambit: Afterlife (Windows, Steam
   build 9977110, December 2026). Other versions are untested.
+- Version 1.3.3 has not been run in the game yet; the tests below were made
+  with earlier versions.
 - Tested at 3440x1440 in fullscreen, with keyboard and mouse and in the game's
   gamepad mode (menus, inventory, rest menu). Version 1.1.0 was also tested in
   2560x1080, 32:9 (3440x968) and 1920x1080 windows and switching between them
@@ -148,6 +155,18 @@ The source code can be built with Visual Studio 2022 (C++ x86 build tools) by
 running build.bat; the result is build\version.dll.
 
 ## Changes
+
+### 1.3.3 (untested in-game)
+
+- Forgotten Gaian fight: the camera could end up too tall and the picture was
+  stretched. The game's own zoom code now works with the original 16:9 camera
+  and only its result is widened.
+- The same change covers other scenes with the same kind of camera code: the
+  second Phoenix fight, Thalamus, Vados, the crow boss, the Avatar and the
+  split-screen spells. According to the code the camera there could jump or
+  stay too close; this was never seen or reported in the game.
+- Safer: the mod no longer calls itself endlessly when the Windows developer
+  setting DevOverrideEnable is on.
 
 ### 1.3.2
 

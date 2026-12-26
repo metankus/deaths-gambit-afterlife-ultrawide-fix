@@ -47,7 +47,7 @@ HookEntry* AddFunc(const char* name, FuncHandler h, int logLevel = LOG_NONE);
 HookEntry* AddVar(const char* name, GetHandler g, SetHandler s, int logLevel = LOG_NONE);
 HookEntry* FindOnly(const char* name, bool isVar = false); // resolve original, no redirect
 
-bool InitModule();
+bool InitModule(void* image = nullptr); // image: another loaded copy of the game exe (tests\host.cpp)
 int InstallHooks(); // returns number of entries resolved
 extern const char* g_simMissName;
 
@@ -73,8 +73,17 @@ inline void CallOrig(HookEntry* e, RValue* r, void* self, void* other, int argc,
 RValue CallBuiltin(HookEntry* e, std::initializer_list<double> args);
 double CallBuiltinNum(HookEntry* e, std::initializer_list<double> args);
 
-// Debug helpers.
+// Compiled game code by name. The table of { name, function, slot } is in the executable itself.
 void InitSymbols();
+uintptr_t GmlFunction(const char* name);   // 0 = not there
+// Object events: void f(self, other). Every call of the event goes to g_eventHandler with `idx`;
+// returns the function that runs the original, or nullptr (not found / code differs).
+typedef void(__cdecl* TEvent)(void* self, void* other);
+extern void (*g_eventHandler)(int idx, void* self, void* other);
+TEvent HookGmlEvent(const char* name, int idx);
+constexpr const char* kGmlPrologue = "55 89 e5 53 57"; // push ebp; mov ebp,esp; push ebx; push edi
+
+// Debug helpers.
 std::string CallerChain(void** esp, int maxNames);
 uintptr_t FirstGmlCaller(void** esp);
 std::string RawChain(void** esp, int n);

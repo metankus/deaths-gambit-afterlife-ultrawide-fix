@@ -58,8 +58,8 @@ HookEntry* FindOnly(const char* name, bool isVar) {
     return e;
 }
 
-bool InitModule() {
-    g_mod.base = (uint8_t*)GetModuleHandleW(nullptr);
+bool InitModule(void* image) {
+    g_mod.base = image ? (uint8_t*)image : (uint8_t*)GetModuleHandleW(nullptr);
     auto* dos = (IMAGE_DOS_HEADER*)g_mod.base;
     auto* nt = (IMAGE_NT_HEADERS32*)(g_mod.base + dos->e_lfanew);
     auto* sec = IMAGE_FIRST_SECTION(nt);
@@ -87,7 +87,7 @@ static std::vector<uintptr_t> FindAllCStrings(const char* str) {
     while (true) {
         it = std::search(it, end, searcher);
         if (it == end) break;
-        if (it > start && it[-1] == 0) out.push_back((uintptr_t)it);
+        out.push_back((uintptr_t)it);   // no NUL needed before it: merged string tails, "application_surface" after a double (2026-12-23); callers check the code around
         ++it;
     }
     return out;
@@ -258,13 +258,14 @@ double CallBuiltinNum(HookEntry* e, std::initializer_list<double> args) {
 }
 
 // ---------------------------------------------------------------------------------------
-// Symbols (debug only): the YYC executable carries a table { name, func, slot } for every
+// Symbols: the YYC executable carries a table { name, func, slot } for every
 // compiled script/event, which lets us name the caller of a built-in.
 
 static std::vector<std::pair<uintptr_t, const char*>> g_syms;
 static uintptr_t g_gmlLo = 0, g_gmlHi = 0;
 
 void InitSymbols() {
+    if (!g_syms.empty()) return;
     uint8_t* anchor = FindCString("gml_Script_window_resizeViewToWindow");
     if (!anchor) { LogLine("[sym] anchor not found"); return; }
     uint32_t* d = (uint32_t*)g_mod.data;
@@ -284,6 +285,31 @@ void InitSymbols() {
     std::sort(g_syms.begin(), g_syms.end());
     if (!g_syms.empty()) { g_gmlLo = g_syms.front().first; g_gmlHi = g_syms.back().first + 0x10000; }
     LogLine("[sym] %u gml symbols", (unsigned)g_syms.size());
+}
+
+uintptr_t GmlFunction(const char* name) {
+    for (auto& s : g_syms) if (strcmp(s.second, name) == 0) return s.first;
+    return 0;
+}
+
+void (*g_eventHandler)(int idx, void* self, void* other) = nullptr;
+extern "C" void __cdecl DispatchEvent(int idx, void* self, void* other) { g_eventHandler(idx, self, other); }
+
+__declspec(naked) static void CommonEventThunk() {
+    __asm {
+        push dword ptr [esp + 8]    // other
+        push dword ptr [esp + 8]    // self
+        push eax                    // event index
+        call DispatchEvent
+        add esp, 12
+        ret
+    }
+}
+
+TEvent HookGmlEvent(const char* name, int idx) {
+    uintptr_t f = GmlFunction(name);
+    if (!f) { LogLine("[hook] %s not found", name); return nullptr; }
+    return (TEvent)InlineHookRva(f - (uintptr_t)g_mod.base, kGmlPrologue, 5, MakeStub(idx, CommonEventThunk));
 }
 
 std::string SymbolFor(uintptr_t addr) {
