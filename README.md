@@ -88,6 +88,11 @@ the HUD moves within about two seconds. Enabled and Log need a restart.
 The ini file is optional; without it the values above are used. Comments in
 the file must be on their own lines (starting with ;), not after a value.
 
+## Known issues
+
+- Sewers and labyrinth areas: the floating dots do not cover a strip of about
+  1/7 of the ultrawide picture. Found in the game code, not checked in-game.
+
 ## Uninstall
 
 Delete version.dll, ultrawide.ini, ultrawide_log.txt and ultrawide_log_prev.txt
