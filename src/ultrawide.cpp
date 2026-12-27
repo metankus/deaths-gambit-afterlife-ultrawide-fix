@@ -472,7 +472,9 @@ static void RunPart(int i, void (*fn)()) {
 
 static void H_GuiSize(HookEntry* e, RValue* r, void* s, void* o, int argc, RValue* a) {
     double T, W, H;
-    if (!g_simStall) {
+    // The frame tick belongs to GlobalVariables' Pre-Draw call. obj_controller_ripple sets the size twice
+    // more while it draws (Draw GUI Begin): no frame of its own, or "drew last frame" checks fail.
+    if (!g_simStall && !InGuiEvent()) {
     HudGateAudit();
     g_frameNo++;
     g_tickQpc = QpcNow();
@@ -566,6 +568,7 @@ static void CamUseLog(const char* what, void* self) {
 
 static HookEntry* hObjIndex;
 static HookEntry* hSprGetName;
+static HookEntry *hSprPartExt, *hSurfPartExt;   // draw_sprite_part_ext, draw_surface_part_ext
 
 static double VisibleGuiWidth() { return g_gui.w + 2 * g_gui.offX; }
 // A draw over the whole 16:9 GUI width, to be widened over the side margins. Never while
@@ -603,9 +606,9 @@ static bool FillSprStretched(HookEntry* e, RValue* r, void* s, void* o, int argc
 // or any sprite stretched far wider than the screen (the "exit without confirming?" dimmer is
 // spr_ability_cd at x -1500..2100, which ends 150 units short of the right edge at 21:9).
 // Returns the new x scale and left edge that cover the visible width as well.
-static bool FillCover(double sw, double left, double width, double* nxs, double* nleft) {
+static bool FillCover(double sw, double left, double width, double* nxs, double* nleft, bool any = false) {
     if (!(sw > 0 && SpansGuiWidth(left, left + width))) return false;
-    if (sw > 16 && width < 1.5 * g_gui.w) return false;
+    if (!any && sw > 16 && width < 1.5 * g_gui.w) return false;
     double nl = std::min(left, -g_gui.offX - 2), nr = std::max(left + width, g_gui.w + g_gui.offX + 2);
     *nxs = (nr - nl) / sw;
     *nleft = nl;
@@ -1198,9 +1201,14 @@ static bool SplitHudShown() {
 // Sprites of the split objects that tell what is on screen: menu parts never move; the HUD's
 // ability bar and item panel are only used by the debug audit (drawn but kept = a gameplay HUD
 // the gate missed).
-enum : signed char { SPR_OTHER = 0, SPR_MENU = 1, SPR_HUD = 2 };
+// Scene pictures of the 16:9 GUI size: SPR_BAND = a dark band, stretched over the whole width;
+// SPR_SIDES = a picture with solid edges, kept as it is and continued over the side margins.
+enum : signed char { SPR_OTHER = 0, SPR_MENU = 1, SPR_HUD = 2, SPR_BAND = 3, SPR_SIDES = 4 };
 static const char* const kMenuSprites[] = { "spr_NEW_inventory_highlight", "spr_compare_items" };
 static const char* const kHudSprites[] = { "spr_NEWabilitybar1", "spr_NEW_itemui" };
+static const char* const kBandSprites[] = { "spr_title_back" };                    // behind an area's name
+static const char* const kSidesSprites[] = { "spr_scoutingeye_fg",                 // vignette of the scouting eye
+    "spr_nightmare_scenes", "spr_nightmare_scenes2" };                             // obj_creepyart2
 static std::vector<signed char> g_sprClass; // sprite index -> SPR_*, -1 not looked up yet
 
 static int SpriteClass(int spr) {
@@ -1213,6 +1221,8 @@ static int SpriteClass(int spr) {
         c = SPR_OTHER;
         for (auto m : kMenuSprites) if (n == m) c = SPR_MENU;
         for (auto m : kHudSprites) if (n == m) c = SPR_HUD;
+        for (auto m : kBandSprites) if (n == m) c = SPR_BAND;
+        for (auto m : kSidesSprites) if (n == m) c = SPR_SIDES;
     }
     return c;
 }
@@ -1356,6 +1366,70 @@ static void HudDump() {
     g_hudStats.clear();
 }
 
+// --- pictures of the 16:9 GUI size ------------------------------------------------------------
+
+// Continues a picture (sw x sh, drawn from left,top with xs,ys) over the side margins with its own
+// edge: two columns just inside the edge, stretched outwards. Same colour and alpha, no overlap.
+static void DrawSides(HookEntry* part, void* s, void* o, double id, double sub, double sw, double sh, double left, double top,
+    double xs, double ys, double col, double alpha) {
+    if (!part || !part->orig || sw < 8) return;
+    double right = left + sw * xs, visL = -g_gui.offX - 2, visR = g_gui.w + g_gui.offX + 2;
+    for (int i = 0; i < 2; i++) {
+        double from = i ? right : visL, to = i ? visR : left;
+        if (to - from <= 0) continue;
+        double v[12] = { id, sub, i ? sw - 4 : 2, 0, 2, sh, from, top, (to - from) / 2, ys, col, alpha };
+        RValue a[12], r = rv_real(0);
+        int n = 0;
+        for (int k = 0; k < 12; k++) if (k != 1 || part == hSprPartExt) a[n++] = rv_real(v[k]);   // surfaces have no sub-image
+        CallOrig(part, &r, s, o, n, a);
+    }
+}
+
+// The whole game picture drawn on the GUI by a glitch effect, sized and placed for a 16:9 picture:
+//   obj_glitch_effect1 (Citadel source, Chamber boss intro): scale = GUI width / picture width from
+//     0,0, too small for a wide picture -> it fills the height and is centred;
+//   obj_glitch_effect_constant1 (terminals): unscaled from -50,-50 -> its 16:9 middle stays there.
+// The terminal's own 16:9 screen goes on over the sides.
+static bool FillGamePicture(HookEntry* e, RValue* r, void* s, void* o, int argc, RValue* a) {
+    static int once = -1, constant = -1, terminal = -1;
+    static bool looked = false;
+    if (argc < 3 || argc > 16) return false;
+    int obj = ObjectOf(s);
+    if (obj < 0) return false;
+    if (!looked) {
+        once = ObjectIndex("obj_glitch_effect1");
+        constant = ObjectIndex("obj_glitch_effect_constant1");
+        terminal = ObjectIndex("obj_pcterminal");
+        looked = !g_objNames.empty();
+    }
+    if (obj != once && obj != constant && obj != terminal) return false;
+    double id = rv_num(a[0]), sw = Num(hSurfW, { id }), sh = Num(hSurfH, { id });
+    if (!(sw > 0 && sh > 0)) return false;
+    if (obj == terminal) {
+        if (argc < 8 || rv_num(a[5]) != 0) return false;
+        double x = rv_num(a[1]), xs = rv_num(a[3]);
+        if (xs > 0 && SpansGuiWidth(x, x + sw * xs))
+            DrawSides(hSurfPartExt, s, o, id, 0, sw, sh, x, rv_num(a[2]), xs, rv_num(a[4]), rv_num(a[6]), rv_num(a[7]));
+        return false;
+    }
+    if (id != VarNum(hAppSurf)) return false;
+    RValue b[16];
+    for (int i = 0; i < argc; i++) b[i] = a[i];
+    if (obj == once) {
+        if (argc < 5) return false;
+        double k = g_gui.h / sh, kw = (VisibleGuiWidth() + 2) / sw;
+        if (kw > k && kw < k * 1.01) k = kw;   // the wide picture's rounding must not leave a line at the sides
+        rv_set_real(b[1], (g_gui.w - sw * k) / 2);
+        rv_set_real(b[2], (g_gui.h - sh * k) / 2);
+        rv_set_real(b[3], k);
+        rv_set_real(b[4], k);
+    } else {
+        rv_set_real(b[1], rv_num(a[1]) - std::max(0.0, (sw - sh * 16 / 9) / 2));
+    }
+    CallOrig(e, r, s, o, argc, b);
+    return true;
+}
+
 // --- table built-ins -------------------------------------------------------------------------
 
 typedef bool (*FillFn)(HookEntry*, RValue*, void*, void*, int, RValue*);
@@ -1418,8 +1492,8 @@ static const DrawDesc kDraws[] = {
     { "draw_vertex_texture", X1(0), 1, nullptr },
     { "draw_vertex_texture_colour", X1(0), 1, nullptr },
     { "draw_vertex_texture_color", X1(0), 1, nullptr },
-    { "draw_surface", X1(1), 2, nullptr },
-    { "draw_surface_ext", X1(1), 2, nullptr },
+    { "draw_surface", X1(1), 2, FillGamePicture },
+    { "draw_surface_ext", X1(1), 2, FillGamePicture },
     { "draw_surface_stretched", X1(1), 2, nullptr },
     { "draw_surface_stretched_ext", X1(1), 2, nullptr },
     { "draw_surface_part", X1(5), 6, nullptr },
@@ -1558,7 +1632,11 @@ static int __cdecl D_DrawSprExtFast(void* self, int spr, int sub, float x, float
                     LogLine("[uw] gui sprite %d %gx%g at %g,%g scale %g,%g", spr, sw, sh, x, y, xs, ys);
                 }
                 double nxs, nl;
-                if (FillCover(sw, left, sw * xs, &nxs, &nl)) {
+                int cls = SpriteClass(spr);
+                if (cls == SPR_SIDES) {
+                    if (alpha > 0) DrawSides(hSprPartExt, self, self, spr, sub, sw, sh, left, y - yo * ys, xs, ys, col, alpha);
+                    filled = true;
+                } else if (FillCover(sw, left, sw * xs, &nxs, &nl, cls == SPR_BAND)) {
                     // Solid fill or dimmer: widen it over the side margins.
                     x = (float)(nl + xo * nxs);
                     xs = (float)nxs;
@@ -1612,6 +1690,10 @@ static int __cdecl D_DrawRectFast(float x1, float y1, float x2, float y2, int ou
             if (SpansGuiWidth(lo, hi)) {
                 float nl = (float)(-g_gui.offX - 2), nh = (float)(g_gui.w + g_gui.offX + 2);
                 if (x1 <= x2) { x1 = nl; x2 = nh; } else { x1 = nh; x2 = nl; }
+            } else if (ParkedOutside(nullptr, -1, lo, hi)) {
+                // Off-screen in the original: obj_controller_ripple paints black strips at -200..0
+                // and 1920..2120 when the game runs in a window.
+                return 0;
             } else {
                 // No instance argument, so the drawing object is unknown: never moved with the
                 // HUD (the gameplay HUD does not use it).
@@ -1669,7 +1751,12 @@ void UltrawideRegister() {
     hCamGetH = AddFunc("camera_get_view_height", H_CamQuery);
     hCamGetX = AddFunc("camera_get_view_x", H_CamQuery);
     hCamGetY = AddFunc("camera_get_view_y", H_CamQuery);
-    for (const auto& d : kDraws) AddFunc(d.name, H_GuiDraw)->user = &d;
+    for (const auto& d : kDraws) {
+        HookEntry* h = AddFunc(d.name, H_GuiDraw);
+        h->user = &d;
+        if (!strcmp(d.name, "draw_sprite_part_ext")) hSprPartExt = h;
+        if (!strcmp(d.name, "draw_surface_part_ext")) hSurfPartExt = h;
+    }
 }
 
 void UltrawidePostInstall() {

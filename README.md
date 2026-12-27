@@ -2,7 +2,7 @@
 
 [![Download](https://img.shields.io/github/v/release/metankus/deaths-gambit-afterlife-ultrawide-fix?label=download&style=flat-square)](https://github.com/metankus/deaths-gambit-afterlife-ultrawide-fix/releases/latest) [![Downloads](https://img.shields.io/github/downloads/metankus/deaths-gambit-afterlife-ultrawide-fix/total?style=flat-square)](https://github.com/metankus/deaths-gambit-afterlife-ultrawide-fix/releases)
 
-**Version 1.3.3 is UNTESTED IN-GAME:** its camera change was checked only against the game's code and in an offline test. If something looks wrong, use [version 1.3.2](https://github.com/metankus/deaths-gambit-afterlife-ultrawide-fix/releases/tag/v1.3.2) and please report it.
+**Version 1.3.3 is UNTESTED IN-GAME:** its changes were checked only against the game's code and in an offline test. If something looks wrong, use [version 1.3.2](https://github.com/metankus/deaths-gambit-afterlife-ultrawide-fix/releases/tag/v1.3.2) and please report it.
 
 An **ultrawide / widescreen fix for Death's Gambit: Afterlife** on PC. It makes the game fill 21:9 screens (3440x1440, 2560x1080) and wider ones without stretching: the camera shows more of the world (Hor+), pixels stay square and sharp, the gameplay HUD moves towards the screen edges and menus, inventory and map stay in the centered 16:9 area.
 
@@ -165,6 +165,14 @@ running build.bat; the result is build\version.dll.
   second Phoenix fight, Thalamus, Vados, the crow boss, the Avatar and the
   split-screen spells. According to the code the camera there could jump or
   stay too close; this was never seen or reported in the game.
+- Full-screen pictures of single scenes that ended at the original 16:9 edges
+  (found in the game's code) now cover the whole width: the dark band behind an
+  area's name, the vignette of the scouting eye, the nightmare drawings, and
+  the game picture under the glitch effects (it was drawn too small in the
+  Citadel source and Chamber scenes, and left a strip on the left at
+  terminals). A terminal's own screen now covers the sides too.
+- In a window, the game's own black strips beside the 16:9 area no longer show
+  in rooms with the wave effect (Sunken City, nightmares).
 - Safer: the mod no longer calls itself endlessly when the Windows developer
   setting DevOverrideEnable is on.
 
